@@ -107,8 +107,9 @@ Run while building milestone 1 (December 2026, Python 3.13, Docker 29.10):
   non-root user, reports healthy 1.6 s after `docker run` and used 43 MiB of memory at idle.
 - `scripts/smoke.py` with the stock OpenAI SDK against the running container.
 
-Not run yet: GitHub Actions itself (this is the first push), and any real provider, which arrives
-in milestone 2.
+- GitHub Actions: both test jobs and the Docker job passed on the first push.
+
+Not run yet: any real provider, which arrives in milestone 2.
 
 ## License
 
