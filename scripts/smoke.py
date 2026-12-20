@@ -1,0 +1,41 @@
+"""Point a stock OpenAI SDK client at a running gateway and check the answers.
+
+python scripts/smoke.py --url http://localhost:8000
+"""
+
+import argparse
+import sys
+
+import openai
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://localhost:8000")
+    args = parser.parse_args()
+
+    sdk = openai.OpenAI(base_url=f"{args.url}/v1", api_key="unused-until-milestone-3")
+    models = sorted(m.id for m in sdk.models.list())
+    print(f"models: {', '.join(models)}")
+    for model in models:
+        reply = sdk.chat.completions.create(
+            model=model, messages=[{"role": "user", "content": "How long does a canary run?"}]
+        )
+        text = reply.choices[0].message.content or ""
+        usage = reply.usage
+        print(f"{model}: {usage.total_tokens if usage else '?'} tokens, {text!r}")
+        if "How long does a canary run?" not in text:
+            print("unexpected answer", file=sys.stderr)
+            return 1
+    try:
+        sdk.chat.completions.create(model="missing", messages=[{"role": "user", "content": "x"}])
+    except openai.NotFoundError:
+        print("unknown model: 404 as expected")
+    else:
+        print("unknown model was accepted", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
