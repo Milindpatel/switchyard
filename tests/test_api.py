@@ -100,12 +100,6 @@ def test_validation_errors_are_400_in_openai_shape(client: TestClient) -> None:
     assert r.json()["error"]["param"] == "temperature"
 
 
-def test_streaming_is_refused_until_it_is_built(client: TestClient) -> None:
-    r = client.post("/v1/chat/completions", json=ask(stream=True))
-    assert r.status_code == 400
-    assert_openai_error(r.json(), "invalid_request_error", "stream_unsupported")
-
-
 def test_injected_fault_is_a_503_in_openai_shape() -> None:
     client = TestClient(create_app(Settings(fake_fail_every=2)))
     assert client.post("/v1/chat/completions", json=ask()).status_code == 200

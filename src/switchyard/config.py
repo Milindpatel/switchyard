@@ -1,14 +1,36 @@
-"""Settings, read from environment variables prefixed with SWITCHYARD_."""
+"""Settings, read from environment variables prefixed with SWITCHYARD_.
 
-from pydantic import Field
+Lists are JSON in the environment, for example SWITCHYARD_OPENAI_MODELS='["gpt-4.1-mini"]'.
+A provider is turned on by listing the models it should serve.
+"""
+
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="SWITCHYARD_", extra="ignore")
 
-    # Offline provider. Lists are JSON in the environment: SWITCHYARD_FAKE_MODELS='["a","b"]'.
+    request_timeout_s: float = Field(default=120.0, gt=0)
+
+    # Offline provider, on by default. Set SWITCHYARD_FAKE_MODELS='[]' to turn it off.
     fake_models: list[str] = Field(default_factory=lambda: ["fake-small", "fake-large"])
     fake_latency_ms: int = Field(default=0, ge=0)
     # 0 never fails. N > 0 makes every Nth call fail with a 503, so failures are repeatable.
     fake_fail_every: int = Field(default=0, ge=0)
+    # 0 never fails. N > 0 breaks every streamed answer after N chunks.
+    fake_fail_after_chunks: int = Field(default=0, ge=0)
+
+    openai_api_key: SecretStr | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_models: list[str] = Field(default_factory=list)
+
+    anthropic_api_key: SecretStr | None = None
+    anthropic_base_url: str = "https://api.anthropic.com"
+    anthropic_models: list[str] = Field(default_factory=list)
+    # Anthropic requires max_tokens; OpenAI-format callers often leave it out.
+    anthropic_default_max_tokens: int = Field(default=4096, ge=1)
+
+    # Ollama's OpenAI-compatible endpoint. Needs no key.
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_models: list[str] = Field(default_factory=list)

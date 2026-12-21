@@ -1,18 +1,40 @@
-"""What every provider adapter implements."""
+"""What every provider adapter implements, and the events a streamed answer is made of."""
 
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Protocol
 
 from switchyard.schemas import ChatCompletionRequest
 
 
 @dataclass(frozen=True)
 class Completion:
-    text: str
     model: str  # the model that actually answered, which is what gets priced
     prompt_tokens: int
     completion_tokens: int
-    finish_reason: Literal["stop", "length"] = "stop"
+    text: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    finish_reason: str = "stop"
+
+
+@dataclass(frozen=True)
+class Delta:
+    """One OpenAI-shaped `choices[0].delta`, with the finish reason on the last one."""
+
+    delta: dict[str, Any]
+    finish_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class StreamUsage:
+    """Sent once, after the last delta: what the whole streamed answer cost."""
+
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+
+
+StreamEvent = Delta | StreamUsage
 
 
 class ProviderError(Exception):
@@ -40,3 +62,7 @@ class Provider(Protocol):
     def models(self) -> list[str]: ...
 
     async def complete(self, request: ChatCompletionRequest) -> Completion: ...
+
+    def stream(self, request: ChatCompletionRequest) -> AsyncGenerator[StreamEvent, None]: ...
+
+    async def aclose(self) -> None: ...

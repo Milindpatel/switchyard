@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "switchyard"
-version = "0.1.0"
+version = "0.2.0"
 description = "A self-hosted LLM gateway: one OpenAI-compatible endpoint with per-team keys, rate limits, budgets and provider failover."
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "openai>=1.40"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "openai>=1.40", "anthropic>=0.40"]
 
 [project.scripts]
 switchyard = "switchyard.cli:app"

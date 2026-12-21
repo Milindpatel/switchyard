@@ -27,6 +27,19 @@ def main() -> int:
         if "How long does a canary run?" not in text:
             print("unexpected answer", file=sys.stderr)
             return 1
+    streamed = "".join(
+        chunk.choices[0].delta.content or ""
+        for chunk in sdk.chat.completions.create(
+            model=models[0],
+            messages=[{"role": "user", "content": "How long does a canary run?"}],
+            stream=True,
+        )
+        if chunk.choices
+    )
+    print(f"{models[0]} streamed: {streamed!r}")
+    if "How long does a canary run?" not in streamed:
+        print("unexpected streamed answer", file=sys.stderr)
+        return 1
     try:
         sdk.chat.completions.create(model="missing", messages=[{"role": "user", "content": "x"}])
     except openai.NotFoundError:
