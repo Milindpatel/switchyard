@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Connections to Redis per gateway process. A burst waits for one, up to the timeout.
     redis_max_connections: int = Field(default=100, ge=1)
     redis_timeout_s: float = Field(default=1.0, gt=0)
+    redis_pool_timeout_s: float = Field(default=10.0, gt=0)
 
     # USD per million tokens for each model (TOML). Unset uses the bundled file, which prices
     # only the offline models.

@@ -157,7 +157,8 @@ switchyard teams set-limits search --rpm 0               # 0 removes a limit
 | `SWITCHYARD_REDIS_URL` | `redis://localhost:6379/0` | Where the buckets live |
 | `SWITCHYARD_RATE_LIMIT_FAIL_OPEN` | `true` | Let requests through when Redis is unreachable |
 | `SWITCHYARD_REDIS_MAX_CONNECTIONS` | `100` | Pool size per gateway process; a burst waits for a free connection |
-| `SWITCHYARD_REDIS_TIMEOUT_S` | `1.0` | Wait for a connection, and socket timeouts |
+| `SWITCHYARD_REDIS_TIMEOUT_S` | `1.0` | Connect and socket timeouts, so an outage is noticed fast |
+| `SWITCHYARD_REDIS_POOL_TIMEOUT_S` | `10.0` | How long a request waits for a free pooled connection under load |
 
 ## Budgets and spend
 

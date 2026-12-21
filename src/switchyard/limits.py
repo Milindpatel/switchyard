@@ -75,17 +75,25 @@ return 1
 """
 
 
-def make_redis(url: str, *, max_connections: int = 100, timeout_s: float = 1.0) -> Redis:
+def make_redis(
+    url: str,
+    *,
+    max_connections: int = 100,
+    timeout_s: float = 1.0,
+    pool_timeout_s: float = 10.0,
+) -> Redis:
     """A client whose pool makes a burst wait for a free connection instead of failing.
 
     redis-py's default pool raises "Too many connections" once it is full, and with a limiter
     that fails open that would wave a burst straight through: the moment limits matter most.
-    Short socket timeouts keep an outage from stalling every request.
+    Short socket timeouts keep an outage from stalling every request. The wait for a free
+    connection is separate and longer: a full pool means load, not an outage, and giving up
+    after a second would fail open under exactly the burst the limits are there for.
     """
     pool = BlockingConnectionPool.from_url(
         url,
         max_connections=max_connections,
-        timeout=timeout_s,
+        timeout=pool_timeout_s,
         socket_timeout=timeout_s,
         socket_connect_timeout=timeout_s,
     )

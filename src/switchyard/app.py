@@ -120,6 +120,7 @@ def create_app(
                 settings.redis_url,
                 max_connections=settings.redis_max_connections,
                 timeout_s=settings.redis_timeout_s,
+                pool_timeout_s=settings.redis_pool_timeout_s,
             )
             if settings.redis_url
             else None

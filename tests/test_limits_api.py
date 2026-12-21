@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import AsyncIterator
 
@@ -13,7 +14,7 @@ from redis.asyncio import Redis
 from switchyard.app import create_app
 from switchyard.config import Settings
 from switchyard.keys import KeyStore
-from switchyard.limits import RateLimiter
+from switchyard.limits import RateLimiter, make_redis
 from switchyard.providers import AnthropicProvider, FakeProvider
 from tests.mock_upstream import Upstream, anthropic_message, anthropic_stream
 
@@ -180,3 +181,26 @@ async def test_a_burst_of_parallel_requests_gets_exactly_the_limit(
     refilled = int(elapsed * 50 / 60)
     assert 50 <= statuses.count(200) <= 50 + refilled
     assert statuses.count(429) == 300 - statuses.count(200)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SWITCHYARD_TEST_REDIS_URL"), reason="needs a real Redis connection pool"
+)
+async def test_a_full_pool_makes_a_burst_wait_not_fail_open(store: KeyStore) -> None:
+    # Two connections for 200 parallel requests: most wait their turn. With a one-second pool
+    # wait on a slow machine they gave up, the limiter failed open and the burst got through.
+    small = make_redis(os.environ["SWITCHYARD_TEST_REDIS_URL"], max_connections=2)
+    await small.flushdb()
+    app = create_app(Settings(), providers=[FakeProvider()], keys=store, limiter=RateLimiter(small))
+    headers = key(store, rpm=20)
+    start = time.monotonic()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        responses = await asyncio.gather(
+            *(client.post("/v1/chat/completions", json=ASK, headers=headers) for _ in range(200))
+        )
+    refilled = int((time.monotonic() - start) * 20 / 60)
+    assert 20 <= [r.status_code for r in responses].count(200) <= 20 + refilled
+    await small.flushdb()
+    await small.aclose()
