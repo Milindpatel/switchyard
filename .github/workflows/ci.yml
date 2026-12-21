@@ -60,6 +60,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Dashboard is generated, alert rules pass their tests
+        run: |
+          python scripts/build_dashboards.py --check
+          promtool() { docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" -w /rules --entrypoint promtool prom/prometheus:v3.5.0 "$@"; }
+          promtool check rules alerts.yml
+          promtool test rules alerts.test.yml | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build image
         run: docker compose build
       - name: Image size budget
@@ -70,7 +76,8 @@ jobs:
           echo "switchyard:local files: ${mb} MB (budget ${IMAGE_BUDGET_MB} MB)" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$mb" -le "$IMAGE_BUDGET_MB"
         env:
-          IMAGE_BUDGET_MB: 200
+          # Raised from 200 in milestone 7 for the OpenTelemetry SDK and OTLP exporter.
+          IMAGE_BUDGET_MB: 210
       - name: Start the stack (gateway, PostgreSQL, Redis)
         run: docker compose up -d --wait
       - name: Smoke test with the stock OpenAI SDK
@@ -119,6 +126,10 @@ jobs:
             | tr -d '\r' | grep -i '^x-switchyard-model:' | cut -d' ' -f2)
           echo "smart was answered by: $served" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$served" = "fake-large"
+      - name: Metrics show the traffic
+        run: |
+          curl -s http://localhost:8000/metrics | grep -E '^switchyard_(requests_total|cost_usd_total|circuit_state)' | tee -a "$GITHUB_STEP_SUMMARY"
+          curl -s http://localhost:8000/metrics | grep -q 'switchyard_requests_total{code="none",route="smart",status="200",team="routed"} 1.0'
       - name: Container logs
         if: failure()
         run: docker compose logs

@@ -11,6 +11,9 @@ from typing import Any
 import httpx
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
+from opentelemetry import propagate, trace
+from opentelemetry.sdk.trace import TracerProvider
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from switchyard import __version__, errors
 from switchyard.auth import authenticate, check_model
@@ -20,6 +23,7 @@ from switchyard.errors import GatewayError, error_body
 from switchyard.keys import Caller, KeyStore
 from switchyard.limits import RateLimiter, make_redis
 from switchyard.meter import Meter, Ticket
+from switchyard.metrics import Metrics
 from switchyard.pricing import PriceTable
 from switchyard.providers import (
     AnthropicProvider,
@@ -45,6 +49,8 @@ from switchyard.schemas import (
     ModelList,
     Usage,
 )
+from switchyard.telemetry import PROVIDER, ROUTE, STARTED, TEAM, TelemetryMiddleware, annotate
+from switchyard.telemetry import tracer_provider as make_tracer_provider
 from switchyard.tokens import TokenUsage, estimate_body, estimate_prompt
 
 REQUEST_ID_HEADER = "x-request-id"
@@ -145,6 +151,8 @@ def create_app(
     limiter: RateLimiter | None = None,
     budgets: BudgetGuard | None = None,
     router: Router | None = None,
+    metrics: Metrics | None = None,
+    traces: TracerProvider | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     if router is None:
@@ -174,7 +182,20 @@ def create_app(
             prices,
             default_output_tokens=settings.budget_default_output_tokens,
         )
-    meter = Meter(limits, budgets, budgets.prices, store)
+    metrics = metrics or Metrics(max_teams=settings.metrics_max_teams)
+    owned_traces = traces is None and settings.otlp_endpoint is not None
+    if owned_traces:
+        assert settings.otlp_endpoint is not None
+        traces = make_tracer_provider(settings.otlp_endpoint)
+    tracer = (
+        traces.get_tracer("switchyard", __version__) if traces is not None else trace.NoOpTracer()
+    )
+    routes.tracer = tracer
+    routes.on_attempt = lambda provider, outcome: metrics.attempts.labels(provider, outcome).inc()
+    metrics.watch_circuits(routes.circuits, routes.opens)
+    limits.metrics = metrics
+    budgets.metrics = metrics
+    meter = Meter(limits, budgets, budgets.prices, store, metrics)
     started = int(time.time())
 
     @asynccontextmanager
@@ -186,18 +207,51 @@ def create_app(
             store.engine.dispose()
         if limits.redis is not None:
             await limits.redis.aclose()
+        if owned_traces and traces is not None:
+            traces.shutdown()
 
     app = FastAPI(title="switchyard", version=__version__, lifespan=lifespan)
     app.state.registry = registry
     app.state.router = routes
     app.state.keys = store
+    app.state.metrics = metrics
     errors.install(app)
+    app.add_middleware(TelemetryMiddleware, metrics=metrics, tracer=tracer)
 
     async def current_caller(request: Request) -> Caller | None:
         """The team and key behind the request; None when keys are turned off."""
         if store is None:
             return None
-        return await authenticate(store, request)
+        caller = await authenticate(store, request)
+        setattr(request.state, TEAM, caller.team)
+        annotate(request, **{"switchyard.team": caller.team})
+        return caller
+
+    def routed(request: Request, route: Route) -> None:
+        setattr(request.state, ROUTE, route.name)
+        annotate(request, **{"switchyard.route": route.name, "switchyard.alias": route.alias})
+
+    def answered(request: Request, outcome: Outcome[Any]) -> None:
+        setattr(request.state, PROVIDER, outcome.target.provider.name)
+        annotate(
+            request,
+            **{
+                "gen_ai.provider.name": outcome.target.provider.name,
+                "gen_ai.request.model": outcome.target.model,
+                "switchyard.attempts": outcome.attempts,
+            },
+        )
+        metrics.request_attempts.labels(request.state.sy_route).observe(outcome.attempts)
+
+    def usage_seen(request: Request, model: str | None, usage: TokenUsage) -> None:
+        annotate(
+            request,
+            **{
+                "gen_ai.response.model": model,
+                "gen_ai.usage.input_tokens": usage.prompt,
+                "gen_ai.usage.output_tokens": usage.completion,
+            },
+        )
 
     @app.middleware("http")
     async def request_id(
@@ -209,6 +263,12 @@ def create_app(
         response = await call_next(request)
         response.headers[REQUEST_ID_HEADER] = rid
         return response
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus() -> Response:
+        """Prometheus text format. Unauthenticated, like /healthz: keep it on the private
+        network the scraper uses."""
+        return Response(generate_latest(metrics.registry), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -235,16 +295,18 @@ def create_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(
         body: ChatCompletionRequest,
+        request: Request,
         response: Response,
         caller: Caller | None = Depends(current_caller),
     ) -> ChatCompletion | StreamingResponse:
         check_model(caller, body.model)
         route = routes.resolve(body.model)
+        routed(request, route)
         ticket = await meter.start(
             caller, body.model, route.models, estimate_prompt(body), body.token_limit()
         )
         if body.stream:
-            return await stream_chat(route, body, ticket)
+            return await stream_chat(request, route, body, ticket)
 
         async def attempt(target: Target) -> Completion:
             return await target.provider.complete(body.model_copy(update={"model": target.model}))
@@ -255,16 +317,16 @@ def create_app(
             await ticket.refund()
             raise
         result = outcome.value
+        answered(request, outcome)
         ticket.served_by(outcome.target.provider.name, outcome.target.model)
-        await ticket.finish(
-            TokenUsage(
-                prompt=result.prompt_tokens,
-                completion=result.completion_tokens,
-                cache_read=result.cache_read_tokens,
-                cache_write=result.cache_write_tokens,
-            ),
-            result.model,
+        tokens = TokenUsage(
+            prompt=result.prompt_tokens,
+            completion=result.completion_tokens,
+            cache_read=result.cache_read_tokens,
+            cache_write=result.cache_write_tokens,
         )
+        await ticket.finish(tokens, result.model)
+        usage_seen(request, result.model, tokens)
         response.headers.update(served(outcome))
         response.headers.update(ticket.headers)
         return ChatCompletion(
@@ -287,8 +349,12 @@ def create_app(
 
     Opened = tuple[AsyncGenerator[StreamEvent, None], StreamEvent | None]
 
+    def first_byte(request: Request, route: Route, provider: str) -> None:
+        elapsed = time.perf_counter() - getattr(request.state, STARTED)
+        metrics.first_token.labels(route.name, provider).observe(elapsed)
+
     async def stream_chat(
-        route: Route, body: ChatCompletionRequest, ticket: Ticket
+        request: Request, route: Route, body: ChatCompletionRequest, ticket: Ticket
     ) -> StreamingResponse:
         async def attempt(target: Target) -> Opened:
             # An attempt lasts until the provider's first event. A provider that fails before
@@ -310,6 +376,8 @@ def create_app(
             raise
         events, first = outcome.value
         target = outcome.target
+        answered(request, outcome)
+        first_byte(request, route, target.provider.name)
         ticket.served_by(target.provider.name, target.model)
 
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
@@ -340,6 +408,7 @@ def create_app(
                 # second answer after half of the first. Report it in the stream, as OpenAI
                 # does, count it against the provider, and stop.
                 routes.failed(target)
+                request.state.sy_error_code = "broken_stream"
                 message = f"Provider {exc.provider} failed mid-stream: {exc}"
                 yield sse(error_body(message, "api_error", exc.code))
                 return
@@ -355,6 +424,7 @@ def create_app(
                         cache_write=usage.cache_write_tokens,
                     )
                     await ticket.finish(tokens, usage.model)
+                    usage_seen(request, usage.model, tokens)
             if include_usage and usage is not None:
                 yield sse(
                     {
@@ -399,6 +469,7 @@ def create_app(
             tuple(t for t in full.targets if isinstance(t.provider, AnthropicProvider)),
             alias=full.alias,
         )
+        routed(request, route)
         if not route.targets:
             raise GatewayError(
                 400,
@@ -425,6 +496,12 @@ def create_app(
             assert isinstance(target.provider, AnthropicProvider)
             return target.provider
 
+        def traced(headers: dict[str, str]) -> dict[str, str]:
+            # The attempt's span becomes Anthropic's parent, in the caller's trace.
+            out = dict(headers)
+            propagate.inject(out)
+            return out
+
         def check(target: Target, upstream: httpx.Response) -> None:
             """Turn a refusal worth retrying into an error the router acts on. Anything else
             (an answer, or a bad request every provider would refuse) goes back as it is."""
@@ -439,7 +516,7 @@ def create_app(
         if not body.get("stream"):
 
             async def forward(target: Target) -> httpx.Response:
-                upstream = await anthropic(target).forward(payload(target), headers)
+                upstream = await anthropic(target).forward(payload(target), traced(headers))
                 check(target, upstream)
                 return upstream
 
@@ -452,6 +529,7 @@ def create_app(
                 await ticket.refund()
                 raise
             upstream = outcome.value
+            answered(request, outcome)
             if upstream.status_code != 200:
                 await ticket.refund()
                 return upstream_error(outcome.target.provider.name, upstream)
@@ -463,6 +541,7 @@ def create_app(
                 await ticket.keep()
             else:
                 await ticket.finish(usage, answer.get("model"))
+                usage_seen(request, answer.get("model"), usage)
             return Response(
                 upstream.content,
                 media_type="application/json",
@@ -470,7 +549,7 @@ def create_app(
             )
 
         async def open_stream(target: Target) -> httpx.Response:
-            upstream = await anthropic(target).open_stream(payload(target), headers)
+            upstream = await anthropic(target).open_stream(payload(target), traced(headers))
             if upstream.status_code != 200:
                 try:
                     await upstream.aread()
@@ -488,10 +567,12 @@ def create_app(
             await ticket.refund()
             raise
         upstream = outcome.value
+        answered(request, outcome)
         if upstream.status_code != 200:
             await ticket.refund()
             return upstream_error(outcome.target.provider.name, upstream)
         target = outcome.target
+        first_byte(request, route, target.provider.name)
         ticket.served_by(target.provider.name, target.model)
         tap = StreamUsageTap()
 
@@ -504,6 +585,7 @@ def create_app(
                     yield part
             except httpx.TransportError as exc:
                 routes.failed(target)
+                request.state.sy_error_code = "broken_stream"
                 error = {
                     "type": "error",
                     "error": {"type": "api_error", "message": f"provider stream broke: {exc}"},
@@ -513,6 +595,7 @@ def create_app(
                 await upstream.aclose()
                 if tap.finished:
                     await ticket.finish(tap.usage, tap.model)
+                    usage_seen(request, tap.model, tap.usage)
                 else:
                     await ticket.keep()
 

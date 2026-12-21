@@ -1,0 +1,92 @@
+# Recording and alert rules for the gateway. Tested by deploy/prometheus/alerts.test.yml:
+#   promtool test rules deploy/prometheus/alerts.test.yml
+groups:
+  - name: switchyard-recording
+    rules:
+      - record: switchyard:provider_attempts:rate5m
+        expr: sum by (provider) (rate(switchyard_provider_attempts_total[5m]))
+      - record: switchyard:provider_failures:rate5m
+        # Rejected requests are the caller's fault, not the provider's, so they don't count.
+        expr: sum by (provider) (rate(switchyard_provider_attempts_total{outcome!~"ok|rejected"}[5m]))
+      - record: switchyard:requests:rate10m
+        expr: sum by (team) (rate(switchyard_requests_total[10m]))
+      - record: switchyard:rate_limited:rate10m
+        expr: sum by (team) (rate(switchyard_requests_total{code="rate_limit_exceeded"}[10m]))
+
+  - name: switchyard-alerts
+    rules:
+      - alert: SwitchyardProviderFailing
+        expr: |
+          switchyard:provider_failures:rate5m / switchyard:provider_attempts:rate5m > 0.5
+          and switchyard:provider_attempts:rate5m > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }} is failing {{ $value | humanizePercentage }} of calls"
+          description: >-
+            More than half of the gateway's calls to {{ $labels.provider }} have failed for 5
+            minutes. Aliases are failing over, so callers may not notice yet, but they are paying
+            for the retries in latency.
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/provider-failing.md
+
+      - alert: SwitchyardCircuitOpen
+        expr: max by (provider) (switchyard_circuit_state) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The circuit for {{ $labels.provider }} has been open or probing for 2 minutes"
+          description: >-
+            The gateway has stopped sending traffic to {{ $labels.provider }} after repeated
+            failures, apart from one probe every 30 s. Requests for its models go to their
+            aliases' fallbacks, or fail if there are none.
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/circuit-open.md
+
+      - alert: SwitchyardNoHealthyProvider
+        expr: sum by (route) (increase(switchyard_requests_total{code="no_healthy_provider"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Requests for {{ $labels.route }} are failing: every provider's circuit is open"
+          description: >-
+            Every target behind {{ $labels.route }} has an open circuit, so callers get 503
+            no_healthy_provider.
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/circuit-open.md
+
+      - alert: SwitchyardBudgetBurn
+        expr: max by (team, period) (switchyard_budget_used_ratio) > 0.9
+        labels:
+          severity: warning
+        annotations:
+          summary: "Team {{ $labels.team }} has used {{ $value | humanizePercentage }} of its {{ $labels.period }} budget"
+          description: >-
+            At 100% the gateway refuses the team's calls with 402 until the budget resets
+            (midnight UTC for daily, the 1st for monthly).
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/budget-burn.md
+
+      - alert: SwitchyardLimiterSaturated
+        expr: |
+          switchyard:rate_limited:rate10m / switchyard:requests:rate10m > 0.25
+          and switchyard:requests:rate10m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of team {{ $labels.team }}'s requests are rate limited"
+          description: >-
+            The team is sending far more than its per-minute limit allows, for 10 minutes. Either
+            its limit is too low for real traffic or a client is retrying in a tight loop.
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/limiter-saturated.md
+
+      - alert: SwitchyardLimiterUnavailable
+        expr: sum by (component) (increase(switchyard_limiter_unavailable_total[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is unreachable, so {{ $labels.component }} are not fully enforced"
+          description: >-
+            The gateway couldn't reach Redis. With the default fail-open setting, rate limits are
+            skipped and budgets are checked only against the database, which doesn't count calls
+            still in flight.
+          runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/limiter-unavailable.md

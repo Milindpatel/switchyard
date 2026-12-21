@@ -13,6 +13,11 @@ class Settings(BaseSettings):
 
     request_timeout_s: float = Field(default=120.0, gt=0)
 
+    # Traces go over OTLP/HTTP here, e.g. http://jaeger:4318. Unset turns tracing off.
+    otlp_endpoint: str | None = None
+    # Distinct team names kept as a metrics label; the rest are counted as "other".
+    metrics_max_teams: int = Field(default=200, ge=1)
+
     # Aliases such as "fast" or "smart", each an ordered list of provider/model targets (TOML).
     routes_file: str | None = None
     # Tries on one target before moving to the next (2 = one retry), and in all for a request.

@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
+from opentelemetry.trace import NoOpTracer, SpanKind, Status, StatusCode, Tracer
+
 from switchyard.errors import GatewayError
 from switchyard.providers.base import Provider, ProviderError
 from switchyard.registry import Registry
@@ -90,6 +92,7 @@ class Breaker:
     failures: int = 0
     opened_at: float = 0.0
     probing: bool = False
+    opens: int = 0  # times the circuit has opened, for the metrics
 
     def allow(self) -> bool:
         """May a request try this provider now? In half-open, only one probe at a time."""
@@ -112,6 +115,8 @@ class Breaker:
         self.failures += 1
         self.probing = False
         if self.state is Circuit.HALF_OPEN or self.failures >= self.threshold:
+            if self.state is not Circuit.OPEN:
+                self.opens += 1
             self.state, self.opened_at = Circuit.OPEN, self.clock()
 
     def release(self) -> None:
@@ -132,6 +137,21 @@ class RetryPolicy:
     breaker_open_s: float = 30.0
 
 
+def attempt_outcome(error: ProviderError | None) -> str:
+    """Name an attempt's result for metrics and traces."""
+    if error is None:
+        return "ok"
+    if error.code == "timeout":
+        return "timeout"
+    if error.code == "provider_unreachable":
+        return "unreachable"
+    if error.status == 429:
+        return "rate_limited"
+    if 400 <= error.status < 500 or not error.retryable:
+        return "rejected"
+    return "server_error"
+
+
 @dataclass(frozen=True)
 class Outcome[T]:
     value: T
@@ -147,6 +167,10 @@ class Router:
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     breakers: dict[str, Breaker] = field(default_factory=dict)
+    # Each attempt is a client span, so a trace shows every retry and failover.
+    tracer: Tracer = field(default_factory=NoOpTracer)
+    # Called with each attempt's provider and outcome (see attempt_outcome), for metrics.
+    on_attempt: Callable[[str, str], None] | None = None
 
     def __post_init__(self) -> None:
         self.routes: dict[str, Route] = {}
@@ -204,9 +228,17 @@ class Router:
                 breaker.state = Circuit.HALF_OPEN
         return {name: str(b.state) for name, b in sorted(self.breakers.items())}
 
+    def opens(self) -> dict[str, int]:
+        return {name: b.opens for name, b in sorted(self.breakers.items())}
+
     def failed(self, target: Target) -> None:
         """A stream broke after it started: count it against the provider, retry nothing."""
         self.breaker(target.provider.name).failure()
+        self._report(target, "broken_stream")
+
+    def _report(self, target: Target, outcome: str) -> None:
+        if self.on_attempt is not None:
+            self.on_attempt(target.provider.name, outcome)
 
     def _backoff(self, retry: int) -> float:
         base = min(self.policy.backoff_ms * 2**retry, 2000) / 1000
@@ -233,24 +265,44 @@ class Router:
                     skipped.append(target.provider.name)
                     break
                 attempts += 1
-                try:
-                    async with asyncio.timeout(timeout_s):
-                        value = await attempt(target)
-                except TimeoutError:
-                    error = ProviderError(
-                        f"no answer within {timeout_s:g} s",
-                        provider=target.provider.name,
-                        status=504,
-                        code="timeout",
-                    )
-                except ProviderError as exc:
-                    error = exc
-                except BaseException:
-                    breaker.release()
-                    raise
-                else:
-                    breaker.success()
-                    return Outcome(value, target, attempts)
+                with self.tracer.start_as_current_span(
+                    f"chat {target.model}",
+                    kind=SpanKind.CLIENT,
+                    attributes={
+                        "gen_ai.operation.name": "chat",
+                        "gen_ai.provider.name": target.provider.name,
+                        "gen_ai.request.model": target.model,
+                        "switchyard.route": route.name,
+                        "switchyard.attempt": attempts,
+                    },
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ) as span:
+                    try:
+                        async with asyncio.timeout(timeout_s):
+                            value = await attempt(target)
+                    except TimeoutError:
+                        error = ProviderError(
+                            f"no answer within {timeout_s:g} s",
+                            provider=target.provider.name,
+                            status=504,
+                            code="timeout",
+                        )
+                    except ProviderError as exc:
+                        error = exc
+                    except BaseException:
+                        breaker.release()
+                        span.set_attribute("error.type", "cancelled")
+                        raise
+                    else:
+                        breaker.success()
+                        self._report(target, "ok")
+                        return Outcome(value, target, attempts)
+                    outcome = attempt_outcome(error)
+                    span.set_attribute("error.type", error.code)
+                    span.set_attribute("switchyard.outcome", outcome)
+                    span.set_status(Status(StatusCode.ERROR, str(error)))
+                self._report(target, outcome)
 
                 if not error.retryable:
                     # The provider answered; the request is what it refused. Other providers

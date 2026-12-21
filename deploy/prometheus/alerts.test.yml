@@ -1,0 +1,136 @@
+# promtool test rules deploy/prometheus/alerts.test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a failing provider alerts after 5 minutes; a healthy or nearly idle one doesn't
+    interval: 1m
+    input_series:
+      - series: switchyard_provider_attempts_total{provider="primary",outcome="ok"}
+        values: 0+6x20
+      - series: switchyard_provider_attempts_total{provider="primary",outcome="server_error"}
+        values: 0+18x20
+      - series: switchyard_provider_attempts_total{provider="primary",outcome="rejected"}
+        values: 0+2x20
+      - series: switchyard_provider_attempts_total{provider="backup",outcome="ok"}
+        values: 0+60x20
+      - series: switchyard_provider_attempts_total{provider="quiet",outcome="timeout"}
+        values: 0+1x20
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SwitchyardProviderFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SwitchyardProviderFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, provider: primary}
+            exp_annotations:
+              summary: "primary is failing 69.23% of calls"
+              description: "More than half of the gateway's calls to primary have failed for 5 minutes. Aliases are failing over, so callers may not notice yet, but they are paying for the retries in latency."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/provider-failing.md
+
+  - name: an open or probing circuit alerts after 2 minutes; a quick blip doesn't
+    interval: 1m
+    input_series:
+      - series: switchyard_circuit_state{provider="primary"}
+        values: 0 2 2 1 2 2 1 1
+      - series: switchyard_circuit_state{provider="backup"}
+        values: 0 2 0 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SwitchyardCircuitOpen
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SwitchyardCircuitOpen
+        exp_alerts:
+          - exp_labels: {severity: warning, provider: primary}
+            exp_annotations:
+              summary: "The circuit for primary has been open or probing for 2 minutes"
+              description: "The gateway has stopped sending traffic to primary after repeated failures, apart from one probe every 30 s. Requests for its models go to their aliases' fallbacks, or fail if there are none."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/circuit-open.md
+
+  - name: no healthy provider alerts at once
+    interval: 1m
+    input_series:
+      - series: switchyard_requests_total{route="smart",team="search",status="503",code="no_healthy_provider"}
+        values: 0 0 3 5
+      - series: switchyard_requests_total{route="fast",team="search",status="200",code="none"}
+        values: 0+50x3
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SwitchyardNoHealthyProvider
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SwitchyardNoHealthyProvider
+        exp_alerts:
+          - exp_labels: {severity: critical, route: smart}
+            exp_annotations:
+              summary: "Requests for smart are failing: every provider's circuit is open"
+              description: "Every target behind smart has an open circuit, so callers get 503 no_healthy_provider."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/circuit-open.md
+
+  - name: a budget past 90% alerts; one at 80% doesn't
+    interval: 1m
+    input_series:
+      - series: switchyard_budget_used_ratio{team="search",period="daily"}
+        values: 0.5 0.8 0.95
+      - series: switchyard_budget_used_ratio{team="search",period="monthly"}
+        values: 0.2 0.3 0.4
+      - series: switchyard_budget_used_ratio{team="support",period="daily"}
+        values: 0.8 0.8 0.8
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SwitchyardBudgetBurn
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: SwitchyardBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: warning, team: search, period: daily}
+            exp_annotations:
+              summary: "Team search has used 95% of its daily budget"
+              description: "At 100% the gateway refuses the team's calls with 402 until the budget resets (midnight UTC for daily, the 1st for monthly)."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/budget-burn.md
+
+  - name: a team mostly rate limited for 10 minutes alerts; a busy but unlimited one doesn't
+    interval: 1m
+    input_series:
+      - series: switchyard_requests_total{route="fast",team="search",status="429",code="rate_limit_exceeded"}
+        values: 0+40x30
+      - series: switchyard_requests_total{route="fast",team="search",status="200",code="none"}
+        values: 0+60x30
+      - series: switchyard_requests_total{route="fast",team="support",status="200",code="none"}
+        values: 0+600x30
+      - series: switchyard_requests_total{route="fast",team="support",status="429",code="rate_limit_exceeded"}
+        values: 0+6x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SwitchyardLimiterSaturated
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SwitchyardLimiterSaturated
+        exp_alerts:
+          - exp_labels: {severity: warning, team: search}
+            exp_annotations:
+              summary: "40% of team search's requests are rate limited"
+              description: "The team is sending far more than its per-minute limit allows, for 10 minutes. Either its limit is too low for real traffic or a client is retrying in a tight loop."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/limiter-saturated.md
+
+  - name: Redis being unreachable alerts at once
+    interval: 1m
+    input_series:
+      - series: switchyard_limiter_unavailable_total{component="rate limits"}
+        values: 0 0 0 4 9
+      - series: switchyard_limiter_unavailable_total{component="budgets"}
+        values: 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SwitchyardLimiterUnavailable
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SwitchyardLimiterUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, component: rate limits}
+            exp_annotations:
+              summary: "Redis is unreachable, so rate limits are not fully enforced"
+              description: "The gateway couldn't reach Redis. With the default fail-open setting, rate limits are skipped and budgets are checked only against the database, which doesn't count calls still in flight."
+              runbook_url: https://github.com/Milindpatel/switchyard/blob/main/docs/runbooks/limiter-unavailable.md

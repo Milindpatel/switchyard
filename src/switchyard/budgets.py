@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from switchyard.errors import GatewayError
 from switchyard.keys import Caller, KeyStore
+from switchyard.metrics import Metrics
 from switchyard.pricing import PriceTable
 from switchyard.tokens import TokenUsage
 
@@ -120,6 +121,7 @@ class BudgetGuard:
         self.prices = prices
         self.default_output_tokens = default_output_tokens
         self._reserve = redis.register_script(RESERVE) if redis is not None else None
+        self.metrics: Metrics | None = None
 
     async def reserve(
         self,
@@ -161,6 +163,8 @@ class BudgetGuard:
                 args=[v for b in budgets for v in (micro(b.limit), b.ttl)] + [amount],
             )
         except RedisError as exc:
+            if self.metrics is not None:
+                self.metrics.limiter_unavailable.labels("budgets").inc()
             log.warning("budget counters unavailable, checking the database instead: %s", exc)
             await self._check_database(caller, budgets)
             return Reservation(caller=caller, budgets=budgets)
@@ -171,6 +175,11 @@ class BudgetGuard:
         totals = [int(v) for v in result[3:]]
         headers = {}
         for budget, total in zip(budgets, totals, strict=True):
+            if self.metrics is not None and budget.limit > 0:
+                used = float(dollars(total) / budget.limit)
+                self.metrics.budget_used.labels(self.metrics.team(caller.team), budget.period).set(
+                    used
+                )
             left = max(Decimal(0), budget.limit - dollars(total))
             headers[f"x-switchyard-budget-remaining-{budget.period}"] = f"{left:.2f}"
         return Reservation(self, caller, budgets, amount, headers, in_redis=True)

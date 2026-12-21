@@ -21,6 +21,7 @@ from redis.exceptions import RedisError
 
 from switchyard.errors import GatewayError
 from switchyard.keys import Caller
+from switchyard.metrics import Metrics
 
 log = logging.getLogger("switchyard.limits")
 
@@ -153,6 +154,7 @@ class RateLimiter:
     def __init__(self, redis: Redis | None, *, fail_open: bool = True) -> None:
         self.redis = redis
         self.fail_open = fail_open
+        self.metrics: Metrics | None = None
         self._acquire = redis.register_script(ACQUIRE) if redis is not None else None
         self._settle = redis.register_script(SETTLE) if redis is not None else None
 
@@ -169,6 +171,8 @@ class RateLimiter:
                 args=[v for b, c in zip(buckets, costs, strict=True) for v in (b.capacity, c)],
             )
         except RedisError as exc:
+            if self.metrics is not None:
+                self.metrics.limiter_unavailable.labels("rate limits").inc()
             if self.fail_open:
                 log.warning("rate limiter unavailable, letting the request through: %s", exc)
                 return Permit()

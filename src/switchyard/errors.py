@@ -64,6 +64,8 @@ def respond(
     param: str | None = None,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
+    # For the metrics and the trace: why this request failed, in one word.
+    request.state.sy_error_code = code or type
     if request.url.path.startswith("/v1/messages"):
         return JSONResponse(anthropic_error_body(status, message), status, headers=headers)
     return JSONResponse(error_body(message, type, code, param), status, headers=headers)

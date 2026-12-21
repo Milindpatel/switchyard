@@ -8,7 +8,7 @@
 which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
 when that provider breaks, and record tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 to 6 are done:** any OpenAI SDK client, and the
+It is being built in milestones. **Milestones 1 to 7 are done:** any OpenAI SDK client, and the
 Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
 Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
 key that belongs to a team, never a provider key. The team and key decide which models it may
@@ -16,8 +16,10 @@ use and how many requests and tokens a minute it may send. Each team can have da
 dollar budgets, and every call is recorded with its cost for chargeback. Limits and budgets are
 enforced in Redis across any number of gateway replicas. Callers can ask for an alias such as
 `smart`, which tries an ordered list of providers, retries what is safe to retry, and skips a
-provider whose circuit breaker is open. Everything, tests included, runs without a provider API
-key.
+provider whose circuit breaker is open. Every request is traced with OpenTelemetry, one span per
+provider attempt, and counted in Prometheus metrics that feed a generated Grafana dashboard and
+six alert rules, each with a promtool test and a runbook. Everything, tests included, runs
+without a provider API key.
 
 ## Status
 
@@ -29,8 +31,8 @@ key.
 | 4 | Rate limits: Redis token buckets per key and team, Alembic migrations, Compose stack | **done** |
 | 5 | Budgets: daily and monthly USD caps per team, reserve then settle; spend record and report | **done** |
 | 6 | Routing and failover: aliases with ordered fallbacks, retries, timeouts, circuit breakers | **done** |
-| 7 | Observability: OpenTelemetry, Prometheus, Grafana, alerts | next |
-| 8 | Integration demo with citewise and agentwatch behind the gateway | planned |
+| 7 | Observability: OpenTelemetry traces, Prometheus metrics, generated Grafana dashboard, tested alerts, runbooks | **done** |
+| 8 | Integration demo with citewise and agentwatch behind the gateway | next |
 | 9 | Load, chaos and overhead benchmarks | planned |
 
 ## Quick start
@@ -85,6 +87,13 @@ python scripts/smoke.py --url http://localhost:8000 --key sy-...
 
 In the image, teams and keys live in SQLite under `/data`; mount a volume there to keep them, or
 set `SWITCHYARD_DATABASE_URL` to PostgreSQL.
+
+With Prometheus, Grafana and Jaeger as well (see Observability below):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d --wait
+# Grafana http://localhost:3000, Prometheus http://localhost:9090, Jaeger http://localhost:16686
+```
 
 ## Teams and gateway keys
 
@@ -213,6 +222,80 @@ Successful calls under a budget carry `x-switchyard-budget-remaining-daily` and 
 | `SWITCHYARD_PRICES_FILE` | bundled | TOML price table |
 | `SWITCHYARD_BUDGET_DEFAULT_OUTPUT_TOKENS` | `1024` | Output reserved for a call that sets no `max_tokens` |
 
+## Observability
+
+### Traces
+
+With `SWITCHYARD_OTLP_ENDPOINT` set (the observability Compose file points it at Jaeger), every
+`/v1` request becomes a server span, and every provider attempt a client span under it, so a
+trace shows each retry and failover in order:
+
+```
+POST /v1/chat/completions        switchyard.route=smart  gen_ai.provider.name=backup  switchyard.attempts=3
+├─ chat p-small   ERROR          switchyard.attempt=1  error.type=provider_unavailable
+├─ chat p-small   ERROR          switchyard.attempt=2  error.type=timeout
+└─ chat b-small                  switchyard.attempt=3
+```
+
+A caller that sends `traceparent` (agentwatch does, through the Anthropic SDK) gets these spans
+in its own trace, and the Anthropic pass-through sends the attempt's context on to Anthropic.
+Spans use the OpenTelemetry GenAI attributes (`gen_ai.operation.name`, `gen_ai.provider.name`,
+`gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens` and
+`output_tokens`) plus the gateway's own: team, route, whether it was an alias, attempts and each
+attempt's outcome. A server span ends with the last byte of a stream, not with its headers.
+
+### Metrics
+
+`GET /metrics` serves Prometheus text. Like `/healthz` it needs no key, so keep it on the
+network your scraper uses.
+
+| Metric | Labels | What it counts |
+|---|---|---|
+| `switchyard_requests_total` | route, team, status, code | Every `/v1` answer; `code` is the error code, `none` on success, `broken_stream` for a stream that failed part way |
+| `switchyard_request_duration_seconds` | route, provider | To the last byte, streams included |
+| `switchyard_time_to_first_token_seconds` | route, provider | Streams: request to the provider's first event |
+| `switchyard_provider_attempts_total` | provider, outcome | Each call to a provider: `ok`, `rejected`, `rate_limited`, `timeout`, `server_error`, `unreachable`, `broken_stream` |
+| `switchyard_request_attempts` | route | Attempts each answered request needed; above 1 is a retry or failover |
+| `switchyard_circuit_state` | provider | 0 closed, 1 half-open, 2 open, read from the router at scrape time |
+| `switchyard_circuit_opens_total` | provider | Times each circuit opened |
+| `switchyard_tokens_total` | team, model, kind | Input, output, cache read and cache write tokens, by the model that answered |
+| `switchyard_cost_usd_total` | team, model | Dollars, priced from the model that answered |
+| `switchyard_budget_used_ratio` | team, period | Spent plus reserved, as a share of the budget, as of the team's last call |
+| `switchyard_limiter_unavailable_total` | component | Calls where Redis was unreachable, so rate limits or budgets weren't fully enforced |
+| `switchyard_requests_in_flight` | | Requests being answered now |
+
+Teams are a label, capped at 200 distinct names (`SWITCHYARD_METRICS_MAX_TEAMS`); later ones
+count as `other`, so a script creating teams can't flood Prometheus. Each process keeps its own
+counters: run Prometheus against every replica and sum.
+
+### Dashboard
+
+`deploy/grafana/dashboards/switchyard.json` is written by `scripts/build_dashboards.py`, never by
+hand: traffic, errors by code, latency, time to first token, provider attempts by outcome, the
+share of requests that needed a retry or failover, circuit state, spend per team over 24 hours
+and per hour by model, tokens, budget used, rate-limited share and Redis outages, filterable by
+team. CI runs the script with `--check` and fails if the committed JSON has drifted, and a test
+checks that every metric a panel queries is one the gateway exports.
+
+### Alerts
+
+`deploy/prometheus/alerts.yml` holds six alerts, each with a runbook in `docs/runbooks/`, and
+`alerts.test.yml` tests each one firing and not firing with `promtool test rules`, in CI.
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| `SwitchyardProviderFailing` | Over half of a provider's calls fail for 5 min (rejected requests don't count) | warning |
+| `SwitchyardCircuitOpen` | A circuit is open or probing for 2 min | warning |
+| `SwitchyardNoHealthyProvider` | A route answered `503 no_healthy_provider` | critical |
+| `SwitchyardBudgetBurn` | A team has used over 90% of a budget | warning |
+| `SwitchyardLimiterSaturated` | Over a quarter of a team's requests are rate limited for 10 min | warning |
+| `SwitchyardLimiterUnavailable` | Redis was unreachable, so limits weren't fully enforced | critical |
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SWITCHYARD_OTLP_ENDPOINT` | unset | OTLP/HTTP endpoint for traces, e.g. `http://jaeger:4318`; unset turns tracing off |
+| `SWITCHYARD_METRICS_MAX_TEAMS` | `200` | Distinct team names kept as a metrics label |
+
 ## Providers
 
 A provider is turned on by listing the models it should serve. Lists are JSON.
@@ -309,6 +392,7 @@ provider's own error body.
 | `POST` | `/v1/messages` | Anthropic Messages API, forwarded byte for byte to Anthropic models |
 | `GET` | `/v1/models` | Every model and alias the caller may use, and which provider owns each |
 | `GET` | `/healthz` | Liveness, version, providers, aliases and each provider's circuit |
+| `GET` | `/metrics` | Prometheus metrics, no key needed |
 
 Every `/v1` call needs a gateway key; `/healthz` does not. Every response carries
 `x-request-id` (the caller's, if it sent one) and answers carry `x-switchyard-provider`,
@@ -397,7 +481,9 @@ and `midstream` (the stream breaks after its first chunk).
 ```bash
 ruff check . && ruff format --check .
 mypy                     # strict
-pytest                   # 178 tests (one needs real Redis); 276 with both variables below set
+pytest                   # 192 tests (one needs real Redis); 291 with both variables below set
+python scripts/build_dashboards.py --check
+promtool test rules deploy/prometheus/alerts.test.yml   # or through the prom/prometheus image
 ```
 
 Two variables add real services to the run: `SWITCHYARD_TEST_DATABASE_URL` (PostgreSQL) and
@@ -439,23 +525,33 @@ closing on a fake clock, `503 no_healthy_provider` with the right `retry-after`,
 budgets reserved at the dearest target and charged at the one that answered, and the
 pass-through failing over between two Anthropic accounts with only the model rewritten.
 
+The observability tests read `/metrics` the way Prometheus does and check each counter after a
+call, a failover, an open circuit, an error, a stream and a broken stream; budgets and Redis
+outages showing up; the team label cap; and traces from an in-memory exporter: the server span
+joining the caller's `traceparent`, one client span per attempt with the failures marked, and
+the pass-through sending Anthropic the attempt's own span as parent.
+
 CI runs all of that on Python 3.12 and 3.13 with PostgreSQL 17 and Redis 7 services. Then it
-builds the image, fails if its files grow past 200 MB, starts the Compose stack, creates a team and
+checks the dashboard against its script, runs `promtool check rules` and `promtool test rules`,
+builds the image, fails if its files grow past 210 MB, starts the Compose stack, creates a team and
 a key inside it with the `switchyard` command, runs `scripts/smoke.py` with the stock OpenAI SDK,
 checks that a team limited to 3 requests a minute gets `200 200 200 429`, and that a team with a
 $0.01 daily budget gets `200` for a call that can fit and `402` for one that can't, then prints
 `switchyard spend` into the job summary. Last it prints `switchyard routes` and checks that a
-team granted only `smart` is answered by `fake-large`, the alias's first target.
+team granted only `smart` is answered by `fake-large`, the alias's first target, and that
+`/metrics` counted that request.
 
 ## What was and wasn't run
 
 Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
 
-- Lint, strict type-check and the 276 tests on PostgreSQL and real Redis, three times over to
+- Lint, strict type-check and the 291 tests on PostgreSQL and real Redis, three times over to
   check the timing-sensitive ones for flakiness.
-- The Docker build. The image holds 194 MB of files (292 MB per `docker image ls`), close to the
-  200 MB budget CI enforces; the database, migration and Redis libraries account for most of
-  the growth since milestone 1's 152 MB. It runs as a non-root user and reports healthy a few
+- The Docker build. The image holds 200 MB of files. Milestone 7's OpenTelemetry SDK and OTLP
+  exporter (with protobuf and requests) added 9 MB; dropping uvicorn's `[standard]` extras that
+  the gateway never used (websockets, file watching, `.env` and YAML loading) took 4 MB back,
+  and the CI budget went from 200 to 210 MB. The database, migration and Redis libraries account
+  for most of the growth since milestone 1's 152 MB. It runs as a non-root user and reports healthy a few
   seconds after start.
 - The Compose stack: the smoke test with a key made by `switchyard keys create`; a team at 3
   requests a minute getting `200 200 200 429` with `retry-after: 20`; a $0.01 daily budget
@@ -465,6 +561,10 @@ Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
   `smart` answered by `fake-large` and refused `fake-small` with `403`, and, with
   `SWITCHYARD_FAKE_FAULTS='["503","503"]'`, `smart` answered by `fake-small` with
   `x-switchyard-attempts: 3` after one retry and one failover.
+- The observability stack (Prometheus 3.5, Grafana 12.2, Jaeger 2.11): after 30 requests,
+  Prometheus scraping the gateway with all ten rules loaded and healthy, Grafana serving the
+  generated dashboard with its Prometheus data source answering, and Jaeger holding the traces,
+  one of them under a `traceparent` sent with the requests. `promtool test rules` passes.
 - GitHub Actions on every push.
 
 Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The

@@ -13,6 +13,7 @@ from switchyard.budgets import BudgetGuard, Reservation
 from switchyard.db import UsageEvent
 from switchyard.keys import Caller, KeyStore
 from switchyard.limits import Permit, RateLimiter
+from switchyard.metrics import Metrics
 from switchyard.pricing import PriceTable
 from switchyard.tokens import TokenUsage
 
@@ -41,6 +42,9 @@ class Ticket:
         cost = self.meter.prices.cost(usage, answered=answered, asked=self.model or self.asked)
         await self.permit.settle(usage.total)
         await self.reservation.settle(cost if cost is not None else Decimal(0))
+        team = self.caller.team if self.caller is not None else None
+        if self.meter.metrics is not None:
+            self.meter.metrics.usage(team, answered, usage, cost)
         store = self.meter.store
         if self.caller is not None and store is not None:
             event = UsageEvent(
@@ -76,7 +80,9 @@ class Meter:
         budgets: BudgetGuard,
         prices: PriceTable,
         store: KeyStore | None,
+        metrics: Metrics | None = None,
     ) -> None:
+        self.metrics = metrics
         self.limiter = limiter
         self.budgets = budgets
         self.prices = prices
