@@ -104,6 +104,49 @@ def to_messages_request(request: ChatCompletionRequest, default_max_tokens: int)
     return body
 
 
+def usage_total(usage: Mapping[str, Any]) -> int:
+    return input_tokens(usage) + int(usage.get("output_tokens") or 0)
+
+
+class StreamUsageTap:
+    """Reads token usage out of a Messages stream as it is relayed, without changing it."""
+
+    def __init__(self) -> None:
+        self._buffer = b""
+        self.prompt = 0
+        self.output = 0
+        self.seen = False
+
+    @property
+    def total(self) -> int:
+        return self.prompt + self.output
+
+    def feed(self, chunk: bytes) -> None:
+        self._buffer += chunk
+        while b"\n\n" in self._buffer:
+            event, self._buffer = self._buffer.split(b"\n\n", 1)
+            for line in event.split(b"\n"):
+                if line.startswith(b"data:"):
+                    self._read(line[5:].strip())
+
+    def _read(self, raw: bytes) -> None:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        if data.get("type") == "message_start":
+            usage = (data.get("message") or {}).get("usage") or {}
+        elif data.get("type") == "message_delta":
+            usage = data.get("usage") or {}
+        else:
+            return
+        self.seen = True
+        self.prompt = max(self.prompt, input_tokens(usage))
+        self.output = max(self.output, int(usage.get("output_tokens") or 0))
+
+
 class AnthropicProvider:
     name = "anthropic"
 

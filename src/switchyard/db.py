@@ -1,13 +1,25 @@
 """Tables for teams and gateway keys. SQLite for local runs, PostgreSQL in deployment.
 
-Tables are created on start-up. Schema migrations arrive when a later milestone first changes
-a table; until then there is nothing to migrate.
+The gateway brings the schema up to date at start-up with the Alembic migrations in
+switchyard/migrations, so an upgrade needs no separate step.
 """
 
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, TypeDecorator, create_engine
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    TypeDecorator,
+    create_engine,
+    inspect,
+    text,
+)
 from sqlalchemy.engine import Dialect, Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.pool import StaticPool
@@ -46,6 +58,9 @@ class Team(Base):
     # None means every model the gateway serves.
     allowed_models: Mapped[list[str] | None] = mapped_column(JSON, default=None)
     created_at: Mapped[datetime] = mapped_column(default=now)
+    # Requests and tokens per minute for the whole team. None means no limit.
+    rpm: Mapped[int | None] = mapped_column(Integer, default=None)
+    tpm: Mapped[int | None] = mapped_column(Integer, default=None)
 
     keys: Mapped[list["ApiKey"]] = relationship(back_populates="team")
 
@@ -66,6 +81,9 @@ class ApiKey(Base):
     expires_at: Mapped[datetime | None] = mapped_column(default=None)
     revoked_at: Mapped[datetime | None] = mapped_column(default=None)
     last_used_at: Mapped[datetime | None] = mapped_column(default=None)
+    # Limits for this key alone, on top of the team's. None means only the team's apply.
+    rpm: Mapped[int | None] = mapped_column(Integer, default=None)
+    tpm: Mapped[int | None] = mapped_column(Integer, default=None)
 
     team: Mapped[Team] = relationship(back_populates="keys")
 
@@ -77,3 +95,31 @@ def make_engine(url: str) -> Engine:
             kwargs["poolclass"] = StaticPool  # one shared in-memory database
         return create_engine(url, **kwargs)
     return create_engine(url, pool_pre_ping=True)
+
+
+def alembic_config() -> Config:
+    config = Config()
+    config.set_main_option("script_location", "switchyard:migrations")
+    return config
+
+
+def migrate(engine: Engine, revision: str = "head") -> None:
+    """Bring the schema up to `revision`.
+
+    A database made by milestone 3, before migrations existed, has the tables but no
+    alembic_version row; it is marked as being at the first revision, then upgraded.
+    """
+    config = alembic_config()
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        tables = set(inspect(connection).get_table_names())
+        if "teams" in tables and "alembic_version" not in tables:
+            command.stamp(config, "0001")
+        command.upgrade(config, revision)
+
+
+def reset(engine: Engine) -> None:
+    """Drop everything, including Alembic's own table. Tests only."""
+    Base.metadata.drop_all(engine)
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE IF EXISTS alembic_version"))

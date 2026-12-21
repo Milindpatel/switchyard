@@ -8,11 +8,12 @@
 which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
 when that provider breaks, and record tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 to 3 are done:** any OpenAI SDK client, and the
+It is being built in milestones. **Milestones 1 to 4 are done:** any OpenAI SDK client, and the
 Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
 Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
-key that belongs to a team, never a provider key, and the team and key decide which models it may
-use. Everything, tests included, runs without a provider API key.
+key that belongs to a team, never a provider key. The team and key decide which models it may
+use and how many requests and tokens a minute it may send, enforced in Redis across any number
+of gateway replicas. Everything, tests included, runs without a provider API key.
 
 ## Status
 
@@ -21,8 +22,8 @@ use. Everything, tests included, runs without a provider API key.
 | 1 | Proxy skeleton: `/v1/chat/completions`, `/v1/models`, `/healthz`, offline provider, Docker, CI | **done** |
 | 2 | Real providers (OpenAI, Anthropic, Ollama) and streaming; `/v1/messages` pass-through | **done** |
 | 3 | Teams and gateway keys, model limits per team and key, `switchyard teams` and `keys` commands | **done** |
-| 4 | Rate limits: Redis token buckets per key and team | next |
-| 5 | Budgets: daily and monthly USD caps per team, reserve then settle | planned |
+| 4 | Rate limits: Redis token buckets per key and team, Alembic migrations, Compose stack | **done** |
+| 5 | Budgets: daily and monthly USD caps per team, reserve then settle | next |
 | 6 | Routing and failover: aliases, retries, circuit breakers | planned |
 | 7 | Observability: OpenTelemetry, Prometheus, Grafana, alerts | planned |
 | 8 | Integration demo with citewise and agentwatch behind the gateway | planned |
@@ -60,7 +61,15 @@ client = anthropic.Anthropic(base_url="http://127.0.0.1:8000", api_key="sy-...")
 # or leave the code alone and set ANTHROPIC_BASE_URL=http://127.0.0.1:8000
 ```
 
-With Docker:
+With Docker Compose (gateway, PostgreSQL for teams and keys, Redis for rate limits):
+
+```bash
+docker compose up -d --wait
+docker compose exec gateway switchyard teams create search --rpm 60 --tpm 100000
+docker compose exec gateway switchyard keys create search
+```
+
+The gateway image on its own:
 
 ```bash
 docker build -t switchyard:local .
@@ -99,16 +108,54 @@ switchyard teams set-models search --all
 - **Revocation is immediate.** Each request checks the database, so a revoked or expired key
   fails on its next call. Unknown, revoked and expired keys get the same `401`, so nobody can
   probe which keys exist. `last_used_at` is written at most once a minute per key.
-- **Teams are where limits will live.** Rate limits (milestone 4) and budgets (milestone 5) attach
-  to the same team and key records.
+- **Teams carry the limits.** Rate limits (below) and budgets (milestone 5) attach to the same
+  team and key records.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SWITCHYARD_DATABASE_URL` | `sqlite:///./switchyard.db` | SQLite, or `postgresql+psycopg://user:pass@host/db` |
 | `SWITCHYARD_REQUIRE_KEYS` | `true` | Set `false` only for local experiments: every caller is then unrestricted |
 
-Tables are created at start-up. There are no migrations yet, because no table has changed since
-it was first created; they arrive with the first change.
+The gateway runs its Alembic migrations at start-up, so upgrading is deploying the new image. A
+database made by milestone 3, before migrations existed, is recognised and upgraded in place with
+its teams and keys; a test builds exactly that database and checks it.
+
+## Rate limits
+
+Teams and keys can each have a limit on requests a minute (`rpm`) and tokens a minute (`tpm`).
+Every limit that applies must have room: a key at 10 a minute in a team at 100 a minute stops at
+10, and the team stops at 100 across all its keys.
+
+```bash
+switchyard teams set-limits search --rpm 600 --tpm 2000000
+switchyard keys set-limits sy-AbCd1234 --rpm 60          # one noisy app, tighter than its team
+switchyard teams set-limits search --rpm 0               # 0 removes a limit
+```
+
+- **Token buckets in Redis.** Each limit is a bucket holding a minute's allowance that refills
+  continuously, so traffic is smoothed rather than reset on the minute. The check and the take
+  for every bucket happen in one Lua script, so they are atomic across any number of gateway
+  replicas: either every bucket has room and all are charged, or none is. Time comes from Redis,
+  so replicas with drifting clocks agree.
+- **Tokens are estimated, then settled.** A request reserves its estimated prompt size from each
+  token bucket. When the answer is done, the gateway settles with the provider's real count,
+  including streamed answers and the Anthropic pass-through, where it reads usage from the
+  events as they are relayed. A failed call gives its tokens back. A long answer can leave a
+  bucket in debt, so the next request waits; the debt never exceeds one minute's allowance.
+- **Callers know where they stand.** A refused request gets `429` with `retry-after` in seconds,
+  which both SDKs honour. Allowed requests carry OpenAI-style `x-ratelimit-limit-requests`,
+  `x-ratelimit-remaining-requests` and the same for tokens, for the tightest bucket.
+- **No limit, no Redis.** Teams and keys without limits never touch Redis.
+- **When Redis is down,** the gateway lets requests through and logs it, by default: an outage
+  in the limiter shouldn't become an outage for every app. Set
+  `SWITCHYARD_RATE_LIMIT_FAIL_OPEN=false` to refuse with `503` instead.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SWITCHYARD_REDIS_URL` | `redis://localhost:6379/0` | Where the buckets live |
+| `SWITCHYARD_RATE_LIMIT_FAIL_OPEN` | `true` | Let requests through when Redis is unreachable |
+| `SWITCHYARD_REDIS_MAX_CONNECTIONS` | `100` | Pool size per gateway process; a burst waits for a free connection |
+| `SWITCHYARD_REDIS_TIMEOUT_S` | `1.0` | Wait for a connection, and socket timeouts |
 
 ## Providers
 
@@ -181,6 +228,9 @@ stream, as OpenAI sends it, and the SDK raises it; the gateway never retries a h
 | No gateway key | `401` | `missing_api_key` |
 | Unknown, revoked or expired gateway key | `401` | `invalid_api_key` |
 | Key may not use the model | `403` | `model_not_allowed` |
+| Team or key over its per-minute limit | `429` + `retry-after` | `rate_limit_exceeded` |
+| One request bigger than a whole minute's token allowance | `413` | `request_exceeds_limit` |
+| Redis down, and the gateway set to refuse | `503` | `rate_limiter_unavailable` |
 | Unknown model | `404` | `model_not_found` |
 | Invalid request | `400` | none |
 | Provider rejects the request | `400` | `provider_rejected`, with the provider's message |
@@ -213,8 +263,12 @@ schedule, so failure tests never flake.
 ```bash
 ruff check . && ruff format --check .
 mypy                     # strict
-pytest                   # 96 tests; 117 with SWITCHYARD_TEST_DATABASE_URL set
+pytest                   # 119 tests; 175 with both variables below set
 ```
+
+Two variables add real services to the run: `SWITCHYARD_TEST_DATABASE_URL` (PostgreSQL) and
+`SWITCHYARD_TEST_REDIS_URL` (Redis). Without them the key tests use SQLite and the limiter tests
+use fakeredis, which runs the same Lua scripts.
 
 Provider adapters are tested through `httpx.MockTransport` with responses in each API's
 documented shape, so no test needs a key or the network. The tests check what the gateway sends
@@ -223,25 +277,34 @@ reasons and every error class, and how streams behave when the provider fails be
 the first byte. Both real SDKs drive the gateway: `openai` for plain and streamed completions
 against OpenAI-style, Anthropic and offline providers, and `anthropic` for `messages.create` and
 `messages.stream` through the pass-through, including their own exception types for a missing,
-wrong or restricted key. The key store tests and the HTTP key tests run on SQLite and, when
-`SWITCHYARD_TEST_DATABASE_URL` points at PostgreSQL, on PostgreSQL too.
+wrong or restricted key.
 
-CI runs all of that on Python 3.12 and 3.13 against a PostgreSQL 17 service, then builds the image, fails if its files grow past
-200 MB, starts the container, waits for its health check, creates a team and a key inside it with the
-`switchyard` command, and runs `scripts/smoke.py` with the stock OpenAI SDK.
+The limiter tests cover each bucket, team and key limits together, a refused request taking
+nothing, settling up and down, the debt floor, refill, the `413`, and Redis outages both ways.
+The burst test fires 300 requests at once at a key limited to 50 a minute and checks that 50 get
+through, plus at most the one or two the bucket refills while the burst runs. On real Redis it
+found a bug: redis-py's default async pool raises "Too many connections" when a burst exceeds
+it, and with the limiter failing open, that let the whole burst through. The gateway now uses a
+blocking pool, so a burst waits for a connection instead.
+
+CI runs all of that on Python 3.12 and 3.13 with PostgreSQL 17 and Redis 7 services. Then it
+builds the image, fails if its files grow past 200 MB, starts the Compose stack, creates a team and
+a key inside it with the `switchyard` command, runs `scripts/smoke.py` with the stock OpenAI SDK,
+and checks that a team limited to 3 requests a minute gets `200 200 200 429`.
 
 ## What was and wasn't run
 
-Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17):
+Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
 
-- Lint, strict type-check and the 117 tests, on SQLite and PostgreSQL.
-- The Docker build. Milestone 3 added SQLAlchemy and the PostgreSQL driver, so the image now
-  holds 184 MB of files (278 MB per `docker image ls`), under the 200 MB budget CI enforces. It
-  runs as a non-root user, reports healthy 1.6 to 3.3 s after `docker run` and used about
-  60 MiB of memory at idle.
-- `scripts/smoke.py` with the stock OpenAI SDK against the running container, with a key made
-  by `switchyard keys create` inside it, plain and streamed, plus a wrong key refused with `401`.
-- The same image against PostgreSQL instead of SQLite, and keys kept across a container restart.
+- Lint, strict type-check and the 175 tests on PostgreSQL and real Redis, run three times
+  to check the timing-sensitive ones for flakiness.
+- The Docker build. The image holds 194 MB of files (292 MB per `docker image ls`), close to the
+  200 MB budget CI enforces; the database, migration and Redis libraries account for most of
+  the growth since milestone 1's 152 MB. It runs as a non-root user and reports healthy a few
+  seconds after start.
+- The Compose stack: the smoke test with a key made by `switchyard keys create`, a team at 3
+  requests a minute getting `200 200 200 429` with `retry-after: 20`, and, with Redis stopped,
+  requests let through with a logged warning, as the fail-open default says.
 - GitHub Actions on every push.
 
 Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The

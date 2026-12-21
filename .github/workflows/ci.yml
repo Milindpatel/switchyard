@@ -26,6 +26,12 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U switchyard" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,9 +46,10 @@ jobs:
           ruff format --check .
       - name: Type-check
         run: mypy
-      - name: Tests (SQLite and PostgreSQL)
+      - name: Tests (SQLite and PostgreSQL, fakeredis and Redis)
         env:
           SWITCHYARD_TEST_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@localhost:5432/switchyard
+          SWITCHYARD_TEST_REDIS_URL: redis://localhost:6379/0
         run: pytest
 
   docker:
@@ -54,31 +61,36 @@ jobs:
         with:
           python-version: "3.13"
       - name: Build image
-        run: docker build -t switchyard:ci .
+        run: docker compose build
       - name: Image size budget
         # Counts the files inside the image, which is stable across storage drivers.
         run: |
-          bytes=$(docker run --rm --user 0 --entrypoint du switchyard:ci -sxb / | cut -f1)
+          bytes=$(docker run --rm --user 0 --entrypoint du switchyard:local -sxb / | cut -f1)
           mb=$((bytes / 1000 / 1000))
-          echo "switchyard:ci files: ${mb} MB (budget ${IMAGE_BUDGET_MB} MB)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "switchyard:local files: ${mb} MB (budget ${IMAGE_BUDGET_MB} MB)" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$mb" -le "$IMAGE_BUDGET_MB"
         env:
           IMAGE_BUDGET_MB: 200
-      - name: Start the container and wait until healthy
-        run: |
-          docker run -d --name switchyard -p 8000:8000 switchyard:ci
-          for _ in $(seq 1 30); do
-            status=$(docker inspect -f '{{.State.Health.Status}}' switchyard)
-            [ "$status" = healthy ] && exit 0
-            sleep 1
-          done
-          echo "container never became healthy" && exit 1
+      - name: Start the stack (gateway, PostgreSQL, Redis)
+        run: docker compose up -d --wait
       - name: Smoke test with the stock OpenAI SDK
         run: |
           pip install openai
-          docker exec switchyard switchyard teams create ci
-          key=$(docker exec switchyard switchyard keys create ci --name smoke --quiet)
+          docker compose exec -T gateway switchyard teams create ci
+          key=$(docker compose exec -T gateway switchyard keys create ci --name smoke --quiet)
           python scripts/smoke.py --url http://localhost:8000 --key "$key" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rate limit holds through the real stack
+        run: |
+          docker compose exec -T gateway switchyard teams create limited --rpm 3
+          key=$(docker compose exec -T gateway switchyard keys create limited --quiet)
+          codes=""
+          for _ in 1 2 3 4; do
+            codes="$codes $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/v1/chat/completions \
+              -H "Authorization: Bearer $key" -H 'content-type: application/json' \
+              -d '{"model":"fake-small","messages":[{"role":"user","content":"hi"}]}')"
+          done
+          echo "4 calls at 3 a minute:$codes" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$codes" = " 200 200 200 429"
       - name: Container logs
         if: failure()
-        run: docker logs switchyard
+        run: docker compose logs

@@ -3,8 +3,8 @@ import asyncio
 import pytest
 
 from switchyard.providers import FakeProvider, ProviderError
-from switchyard.providers.fake import count_tokens
 from switchyard.schemas import ChatCompletionRequest
+from switchyard.tokens import count_tokens
 
 
 def request(text: str) -> ChatCompletionRequest:

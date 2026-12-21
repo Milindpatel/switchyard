@@ -49,3 +49,26 @@ def test_errors_exit_non_zero(db: str) -> None:
     run("teams", "create", "a")
     assert runner.invoke(app, ["teams", "create", "a"]).exit_code == 1
     assert runner.invoke(app, ["teams", "set-models", "a"]).exit_code == 1
+
+
+def test_limits(db: str) -> None:
+    run("teams", "create", "search", "--rpm", "60")
+    assert "rpm=60\ttpm=none" in run("teams", "list")
+    run("teams", "set-limits", "search", "--tpm", "100000")
+    assert "rpm=60\ttpm=100000" in run("teams", "list")  # rpm left alone
+    run("teams", "set-limits", "search", "--rpm", "0")
+    assert "rpm=none\ttpm=100000" in run("teams", "list")
+
+    key = run("keys", "create", "search", "--rpm", "5", "--quiet").strip()
+    prefix = key[:11]
+    assert "rpm=5\ttpm=none" in run("keys", "list")
+    run("keys", "set-limits", prefix, "--tpm", "500")
+    assert "rpm=5\ttpm=500" in run("keys", "list")
+    caller = KeyStore(db).authenticate(key)
+    assert caller is not None
+    assert (caller.team_rpm, caller.team_tpm, caller.key_rpm, caller.key_tpm) == (
+        None,
+        100000,
+        5,
+        500,
+    )

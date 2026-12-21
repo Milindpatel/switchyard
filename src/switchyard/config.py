@@ -17,6 +17,14 @@ class Settings(BaseSettings):
     require_keys: bool = True
     database_url: str = "sqlite:///./switchyard.db"
 
+    # Rate limits live in Redis. Redis is only contacted for a team or key that has a limit.
+    redis_url: str | None = "redis://localhost:6379/0"
+    # If Redis is down: true lets requests through (and logs it), false refuses them with 503.
+    rate_limit_fail_open: bool = True
+    # Connections to Redis per gateway process. A burst waits for one, up to the timeout.
+    redis_max_connections: int = Field(default=100, ge=1)
+    redis_timeout_s: float = Field(default=1.0, gt=0)
+
     # Offline provider, on by default. Set SWITCHYARD_FAKE_MODELS='[]' to turn it off.
     fake_models: list[str] = Field(default_factory=lambda: ["fake-small", "fake-large"])
     fake_latency_ms: int = Field(default=0, ge=0)

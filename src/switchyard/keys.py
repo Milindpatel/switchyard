@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
-from switchyard.db import ApiKey, Base, Team, make_engine, now
+from switchyard.db import ApiKey, Team, make_engine, migrate, now
 
 KEY_PREFIX = "sy-"
 VISIBLE_CHARS = 8  # after "sy-": enough to tell keys apart, far too few to guess the rest
@@ -53,6 +53,11 @@ class Caller:
     key_id: int
     key_prefix: str
     allowed_models: frozenset[str] | None
+    # Per-minute limits. None means no limit at that level.
+    team_rpm: int | None = None
+    team_tpm: int | None = None
+    key_rpm: int | None = None
+    key_tpm: int | None = None
 
     def may_use(self, model: str) -> bool:
         return self.allowed_models is None or model in self.allowed_models
@@ -65,7 +70,7 @@ class NotFound(LookupError):
 class KeyStore:
     def __init__(self, database_url: str) -> None:
         self.engine = make_engine(database_url)
-        Base.metadata.create_all(self.engine)
+        migrate(self.engine)
         self._session = sessionmaker(self.engine, expire_on_commit=False)
 
     def session(self) -> Session:
@@ -73,8 +78,15 @@ class KeyStore:
 
     # ---- teams ---------------------------------------------------------------------------
 
-    def create_team(self, name: str, models: list[str] | None = None) -> Team:
-        team = Team(name=name, allowed_models=models)
+    def create_team(
+        self,
+        name: str,
+        models: list[str] | None = None,
+        *,
+        rpm: int | None = None,
+        tpm: int | None = None,
+    ) -> Team:
+        team = Team(name=name, allowed_models=models, rpm=rpm, tpm=tpm)
         with self.session() as s:
             s.add(team)
             try:
@@ -89,6 +101,18 @@ class KeyStore:
             team.allowed_models = models
             s.commit()
             return team
+
+    def set_team_limits(self, name: str, *, rpm: int | None, tpm: int | None) -> Team:
+        """Set both limits exactly; None removes a limit."""
+        with self.session() as s:
+            team = self._team(s, name)
+            team.rpm, team.tpm = rpm, tpm
+            s.commit()
+            return team
+
+    def get_team(self, name: str) -> Team:
+        with self.session() as s:
+            return self._team(s, name)
 
     def list_teams(self) -> list[Team]:
         with self.session() as s:
@@ -110,6 +134,8 @@ class KeyStore:
         name: str = "",
         models: list[str] | None = None,
         expires_in: timedelta | None = None,
+        rpm: int | None = None,
+        tpm: int | None = None,
     ) -> tuple[str, ApiKey]:
         """Return the new key and its record. The key is never retrievable again."""
         with self.session() as s:
@@ -123,6 +149,8 @@ class KeyStore:
                     key_hash=hash_key(raw),
                     allowed_models=models,
                     expires_at=now() + expires_in if expires_in else None,
+                    rpm=rpm,
+                    tpm=tpm,
                 )
                 s.add(record)
                 try:
@@ -140,11 +168,28 @@ class KeyStore:
                 query = query.where(ApiKey.team_id == self._team(s, team).id)
             return list(s.scalars(query))
 
+    def get_key(self, prefix: str) -> ApiKey:
+        with self.session() as s:
+            return self._key(s, prefix)
+
+    def set_key_limits(self, prefix: str, *, rpm: int | None, tpm: int | None) -> ApiKey:
+        """Set both limits exactly; None removes a limit."""
+        with self.session() as s:
+            record = self._key(s, prefix)
+            record.rpm, record.tpm = rpm, tpm
+            s.commit()
+            return record
+
+    @staticmethod
+    def _key(s: Session, prefix: str) -> ApiKey:
+        record = s.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
+        if record is None:
+            raise NotFound(f"no key starting {prefix!r}")
+        return record
+
     def revoke(self, prefix: str) -> ApiKey:
         with self.session() as s:
-            record = s.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
-            if record is None:
-                raise NotFound(f"no key starting {prefix!r}")
+            record = self._key(s, prefix)
             if record.revoked_at is None:
                 record.revoked_at = now()
                 s.commit()
@@ -179,4 +224,8 @@ class KeyStore:
                 key_id=record.id,
                 key_prefix=record.prefix,
                 allowed_models=narrow(record.team.allowed_models, record.allowed_models),
+                team_rpm=record.team.rpm,
+                team_tpm=record.team.tpm,
+                key_rpm=record.rpm,
+                key_tpm=record.tpm,
             )

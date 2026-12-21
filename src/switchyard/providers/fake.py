@@ -6,21 +6,15 @@ overhead benchmark measures the gateway against.
 
 import asyncio
 import itertools
-import math
 from collections.abc import AsyncGenerator
 from typing import Literal
 
 from switchyard.providers.base import Completion, Delta, ProviderError, StreamEvent, StreamUsage
 from switchyard.schemas import ChatCompletionRequest
+from switchyard.tokens import CHARS_PER_TOKEN, count_tokens, estimate_prompt
 
 # Rough OpenAI-style accounting: about four characters a token, plus a few tokens of framing
-# per message. Close enough for budgets and dashboards; real providers report exact counts.
-CHARS_PER_TOKEN = 4
-MESSAGE_OVERHEAD_TOKENS = 3
-
-
-def count_tokens(text: str) -> int:
-    return math.ceil(len(text) / CHARS_PER_TOKEN) if text else 0
+# per message. Close enough for limits and dashboards; real providers report exact counts.
 
 
 class FakeProvider:
@@ -58,9 +52,7 @@ class FakeProvider:
                 code="provider_unavailable",
             )
 
-        prompt_tokens = sum(
-            count_tokens(m.text()) + MESSAGE_OVERHEAD_TOKENS for m in request.messages
-        )
+        prompt_tokens = estimate_prompt(request)
         last_user = next((m.text() for m in reversed(request.messages) if m.role == "user"), "")
         text = f"Offline answer from {request.model}. You asked: {last_user.strip()}"
 

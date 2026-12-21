@@ -1,0 +1,41 @@
+# The gateway with PostgreSQL for teams and keys and Redis for rate limits.
+#   docker compose up -d --wait
+#   docker compose exec gateway switchyard teams create search --rpm 60
+#   docker compose exec gateway switchyard keys create search
+services:
+  gateway:
+    build: .
+    image: switchyard:local
+    ports: ["8000:8000"]
+    environment:
+      SWITCHYARD_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@postgres:5432/switchyard
+      SWITCHYARD_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: switchyard
+      POSTGRES_PASSWORD: switchyard
+      POSTGRES_DB: switchyard
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "switchyard"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 20s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 10s
+      retries: 10
+
+volumes:
+  postgres-data:

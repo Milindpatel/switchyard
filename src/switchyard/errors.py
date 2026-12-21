@@ -32,6 +32,7 @@ class GatewayError(Exception):
         type: str = "invalid_request_error",
         code: str | None = None,
         param: str | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
@@ -39,6 +40,7 @@ class GatewayError(Exception):
         self.type = type
         self.code = code
         self.param = param
+        self.headers = headers or {}
 
 
 def error_body(
@@ -59,10 +61,11 @@ def respond(
     type: str,
     code: str | None = None,
     param: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     if request.url.path.startswith("/v1/messages"):
-        return JSONResponse(anthropic_error_body(status, message), status)
-    return JSONResponse(error_body(message, type, code, param), status)
+        return JSONResponse(anthropic_error_body(status, message), status, headers=headers)
+    return JSONResponse(error_body(message, type, code, param), status, headers=headers)
 
 
 def provider_error_type(status: int) -> str:
@@ -76,7 +79,7 @@ def provider_error_type(status: int) -> str:
 def install(app: FastAPI) -> None:
     @app.exception_handler(GatewayError)
     async def _gateway(request: Request, exc: GatewayError) -> JSONResponse:
-        return respond(request, exc.status, exc.message, exc.type, exc.code, exc.param)
+        return respond(request, exc.status, exc.message, exc.type, exc.code, exc.param, exc.headers)
 
     @app.exception_handler(ProviderError)
     async def _provider(request: Request, exc: ProviderError) -> JSONResponse:

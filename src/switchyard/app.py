@@ -17,6 +17,7 @@ from switchyard.auth import authenticate, check_model
 from switchyard.config import Settings
 from switchyard.errors import GatewayError, error_body
 from switchyard.keys import Caller, KeyStore
+from switchyard.limits import Permit, RateLimiter, make_redis
 from switchyard.providers import (
     AnthropicProvider,
     Delta,
@@ -26,7 +27,7 @@ from switchyard.providers import (
     ProviderError,
     StreamUsage,
 )
-from switchyard.providers.anthropic import passthrough_headers
+from switchyard.providers.anthropic import StreamUsageTap, passthrough_headers, usage_total
 from switchyard.providers.http import error_for_status
 from switchyard.registry import Registry
 from switchyard.schemas import (
@@ -38,6 +39,7 @@ from switchyard.schemas import (
     ModelList,
     Usage,
 )
+from switchyard.tokens import estimate_body, estimate_prompt
 
 REQUEST_ID_HEADER = "x-request-id"
 PROVIDER_HEADER = "x-switchyard-provider"
@@ -103,10 +105,23 @@ def create_app(
     settings: Settings | None = None,
     providers: list[Provider] | None = None,
     keys: KeyStore | None = None,
+    limiter: RateLimiter | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     registry = Registry(providers if providers is not None else default_providers(settings))
     store = (keys or KeyStore(settings.database_url)) if settings.require_keys else None
+    if limiter is None:
+        redis = (
+            make_redis(
+                settings.redis_url,
+                max_connections=settings.redis_max_connections,
+                timeout_s=settings.redis_timeout_s,
+            )
+            if settings.redis_url
+            else None
+        )
+        limiter = RateLimiter(redis, fail_open=settings.rate_limit_fail_open)
+    limits = limiter
     started = int(time.time())
 
     @asynccontextmanager
@@ -116,6 +131,8 @@ def create_app(
             await provider.aclose()
         if store is not None:
             store.engine.dispose()
+        if limits.redis is not None:
+            await limits.redis.aclose()
 
     app = FastAPI(title="switchyard", version=__version__, lifespan=lifespan)
     app.state.registry = registry
@@ -177,11 +194,18 @@ def create_app(
     ) -> ChatCompletion | StreamingResponse:
         check_model(caller, body.model)
         provider = find(body.model)
+        permit = await limits.acquire(caller, estimate_prompt(body))
         if body.stream:
-            return await stream_chat(provider, body)
+            return await stream_chat(provider, body, permit)
 
-        result = await provider.complete(body)
+        try:
+            result = await provider.complete(body)
+        except BaseException:
+            await permit.settle(0)
+            raise
+        await permit.settle(result.prompt_tokens + result.completion_tokens)
         response.headers[PROVIDER_HEADER] = provider.name
+        response.headers.update(permit.headers)
         return ChatCompletion(
             id=f"chatcmpl-{uuid.uuid4().hex}",
             created=int(time.time()),
@@ -200,7 +224,9 @@ def create_app(
             ),
         )
 
-    async def stream_chat(provider: Provider, body: ChatCompletionRequest) -> StreamingResponse:
+    async def stream_chat(
+        provider: Provider, body: ChatCompletionRequest, permit: Permit
+    ) -> StreamingResponse:
         events = provider.stream(body)
         # Wait for the provider's first event before answering. A provider that fails before
         # sending anything gets a normal HTTP error, which is the point where failover is safe.
@@ -210,6 +236,7 @@ def create_app(
             first = None
         except BaseException:
             await events.aclose()
+            await permit.settle(0)
             raise
 
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
@@ -243,6 +270,8 @@ def create_app(
                 return
             finally:
                 await events.aclose()
+                spent = usage.prompt_tokens + usage.completion_tokens if usage else None
+                await permit.settle(spent if spent is not None else permit.reserved)
             if include_usage and usage is not None:
                 yield sse(
                     {
@@ -261,7 +290,9 @@ def create_app(
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(
-            relay(), media_type="text/event-stream", headers={PROVIDER_HEADER: provider.name}
+            relay(),
+            media_type="text/event-stream",
+            headers={PROVIDER_HEADER: provider.name, **permit.headers},
         )
 
     @app.post("/v1/messages", response_model=None)
@@ -286,28 +317,46 @@ def create_app(
                 param="model",
             )
         headers = passthrough_headers(request.headers)
+        permit = await limits.acquire(caller, estimate_body(raw))
 
         if not body.get("stream"):
-            upstream = await provider.forward(raw, headers)
+            try:
+                upstream = await provider.forward(raw, headers)
+            except BaseException:
+                await permit.settle(0)
+                raise
             if upstream.status_code != 200:
+                await permit.settle(0)
                 return upstream_error(provider, upstream)
+            try:
+                spent = usage_total(upstream.json().get("usage") or {})
+            except (ValueError, AttributeError):
+                spent = permit.reserved
+            await permit.settle(spent)
             return Response(
                 upstream.content,
                 media_type="application/json",
-                headers={PROVIDER_HEADER: provider.name},
+                headers={PROVIDER_HEADER: provider.name, **permit.headers},
             )
 
-        upstream = await provider.open_stream(raw, headers)
+        try:
+            upstream = await provider.open_stream(raw, headers)
+        except BaseException:
+            await permit.settle(0)
+            raise
         if upstream.status_code != 200:
             await upstream.aread()
             await upstream.aclose()
+            await permit.settle(0)
             return upstream_error(provider, upstream)
+        tap = StreamUsageTap()
 
         async def relay() -> AsyncIterator[bytes]:
             # aiter_bytes, not aiter_raw: httpx undoes any gzip from the provider, and the
             # gateway's own response carries no content-encoding.
             try:
                 async for part in upstream.aiter_bytes():
+                    tap.feed(part)
                     yield part
             except httpx.TransportError as exc:
                 error = {
@@ -317,9 +366,12 @@ def create_app(
                 yield f"event: error\ndata: {json.dumps(error)}\n\n".encode()
             finally:
                 await upstream.aclose()
+                await permit.settle(tap.total if tap.seen else permit.reserved)
 
         return StreamingResponse(
-            relay(), media_type="text/event-stream", headers={PROVIDER_HEADER: provider.name}
+            relay(),
+            media_type="text/event-stream",
+            headers={PROVIDER_HEADER: provider.name, **permit.headers},
         )
 
     def upstream_error(provider: AnthropicProvider, upstream: httpx.Response) -> Response:
