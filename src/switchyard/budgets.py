@@ -4,8 +4,8 @@ A call reserves what it could cost at most (its estimated prompt plus its output
 model's prices) against each budget that applies, in one Lua script, so concurrent calls on any
 number of replicas can't all slip past the same last dollar. When the answer is done, the
 reservation is settled to the real cost. The only overspend possible is a call whose real cost
-beats its reservation, which needs an output cap larger than the default and a provider that
-ignores it; reservations themselves never take a budget past its cap.
+beats its reservation: a prompt longer than its estimate, or a provider writing past max_tokens.
+Reservations themselves never take a budget past its cap.
 
 Counters live in Redis in millionths of a dollar. The database's usage table is the durable
 record: after a Redis restart, a missing counter is seeded from it before it is used.
