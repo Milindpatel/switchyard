@@ -48,7 +48,7 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content, reply.usage)
 ```
 
-The Anthropic SDK works the same way, through the pass-through:
+For Anthropic models (see Providers below), the Anthropic SDK works the same way through the pass-through:
 
 ```python
 import anthropic
