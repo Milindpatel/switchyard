@@ -1,11 +1,36 @@
-"""Command line: `switchyard serve` and `switchyard version`."""
+"""Command line: run the gateway, and manage teams and gateway keys."""
+
+from datetime import timedelta
+from typing import NoReturn
 
 import typer
 import uvicorn
 
 from switchyard import __version__
+from switchyard.config import Settings
+from switchyard.keys import KeyStore, NotFound
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
+teams = typer.Typer(no_args_is_help=True, help="Create and list teams.")
+keys = typer.Typer(no_args_is_help=True, help="Create, list and revoke gateway keys.")
+app.add_typer(teams, name="teams")
+app.add_typer(keys, name="keys")
+
+
+def store() -> KeyStore:
+    return KeyStore(Settings().database_url)
+
+
+def model_list(models: str | None) -> list[str] | None:
+    """'a,b' -> ['a', 'b']; nothing -> None, which means every model."""
+    if models is None:
+        return None
+    return [m.strip() for m in models.split(",") if m.strip()]
+
+
+def fail(message: str) -> NoReturn:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(1)
 
 
 @app.command()
@@ -21,3 +46,90 @@ def serve(
 def version() -> None:
     """Print the version."""
     typer.echo(__version__)
+
+
+@teams.command("create")
+def teams_create(
+    name: str,
+    models: str | None = typer.Option(
+        None, help="Comma-separated models the team may use. Leave out for every model."
+    ),
+) -> None:
+    try:
+        team = store().create_team(name, model_list(models))
+    except ValueError as exc:
+        fail(str(exc))
+    typer.echo(f"created team {team.name}")
+
+
+@teams.command("set-models")
+def teams_set_models(
+    name: str,
+    models: str | None = typer.Option(None, help="Comma-separated models."),
+    all_models: bool = typer.Option(False, "--all", help="Allow every model."),
+) -> None:
+    if (models is None) == (not all_models):
+        fail("pass either --models or --all")
+    try:
+        store().set_team_models(name, None if all_models else model_list(models))
+    except NotFound as exc:
+        fail(str(exc))
+    typer.echo(f"updated team {name}")
+
+
+@teams.command("list")
+def teams_list() -> None:
+    for team in store().list_teams():
+        allowed = ",".join(team.allowed_models) if team.allowed_models is not None else "all"
+        typer.echo(f"{team.name}\tmodels={allowed}")
+
+
+@keys.command("create")
+def keys_create(
+    team: str,
+    name: str = typer.Option("", help="A label, such as the app that will use the key."),
+    models: str | None = typer.Option(
+        None, help="Comma-separated models, narrower than the team's. Leave out for the team's."
+    ),
+    expires_days: int | None = typer.Option(None, min=1, help="Days until the key stops working."),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Print only the key."),
+) -> None:
+    """Create a key. It is printed once and cannot be shown again."""
+    expires = timedelta(days=expires_days) if expires_days else None
+    try:
+        raw, record = store().create_key(
+            team, name=name, models=model_list(models), expires_in=expires
+        )
+    except NotFound as exc:
+        fail(str(exc))
+    if quiet:
+        typer.echo(raw)
+        return
+    typer.echo(f"key for team {team} (prefix {record.prefix}). It will not be shown again:")
+    typer.echo(raw)
+
+
+@keys.command("list")
+def keys_list(team: str | None = typer.Option(None, help="Only this team's keys.")) -> None:
+    try:
+        records = store().list_keys(team)
+    except NotFound as exc:
+        fail(str(exc))
+    for k in records:
+        state = "revoked" if k.revoked_at else "active"
+        expires = k.expires_at.date().isoformat() if k.expires_at else "never"
+        used = k.last_used_at.isoformat(timespec="seconds") if k.last_used_at else "never"
+        typer.echo(
+            f"{k.prefix}\tteam={k.team.name}\tname={k.name or '-'}\t{state}"
+            f"\texpires={expires}\tlast_used={used}"
+        )
+
+
+@keys.command("revoke")
+def keys_revoke(prefix: str) -> None:
+    """Revoke a key by the prefix that `keys list` shows. It stops working at once."""
+    try:
+        store().revoke(prefix)
+    except NotFound as exc:
+        fail(str(exc))
+    typer.echo(f"revoked {prefix}")

@@ -18,8 +18,8 @@ from switchyard.config import Settings
 def test_sdk_through_the_asgi_app() -> None:
     sdk = openai.OpenAI(
         base_url="http://testserver/v1",
-        api_key="unused-until-milestone-3",
-        http_client=TestClient(create_app(Settings())),
+        api_key="keys-are-off-in-this-test",
+        http_client=TestClient(create_app(Settings(require_keys=False))),
         max_retries=0,
     )
     reply = sdk.chat.completions.create(
@@ -40,7 +40,7 @@ def live_url() -> Iterator[str]:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     config = uvicorn.Config(
-        create_app(Settings()), host="127.0.0.1", port=port, log_level="warning"
+        create_app(Settings(require_keys=False)), host="127.0.0.1", port=port, log_level="warning"
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
@@ -58,7 +58,7 @@ def live_url() -> Iterator[str]:
 
 
 def test_stock_sdk_against_a_running_server(live_url: str) -> None:
-    sdk = openai.OpenAI(base_url=f"{live_url}/v1", api_key="unused-until-milestone-3")
+    sdk = openai.OpenAI(base_url=f"{live_url}/v1", api_key="keys-are-off-in-this-test")
     reply = sdk.chat.completions.create(
         model="fake-small",
         messages=[

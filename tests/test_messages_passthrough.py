@@ -20,7 +20,7 @@ def gateway(upstream: Upstream) -> TestClient:
         base_url="https://api.anthropic.test",
         transport=upstream.transport(),
     )
-    return TestClient(create_app(Settings(), providers=[claude, FakeProvider()]))
+    return TestClient(create_app(Settings(require_keys=False), providers=[claude, FakeProvider()]))
 
 
 def sdk(client: TestClient) -> anthropic.Anthropic:

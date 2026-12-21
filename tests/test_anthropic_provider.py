@@ -22,7 +22,7 @@ def provider(upstream: Upstream) -> AnthropicProvider:
 
 
 def gateway(upstream: Upstream) -> TestClient:
-    return TestClient(create_app(Settings(), providers=[provider(upstream)]))
+    return TestClient(create_app(Settings(require_keys=False), providers=[provider(upstream)]))
 
 
 def req(**fields: object) -> ChatCompletionRequest:

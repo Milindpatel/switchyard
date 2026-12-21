@@ -9,12 +9,14 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 
 from switchyard import __version__, errors
+from switchyard.auth import authenticate, check_model
 from switchyard.config import Settings
 from switchyard.errors import GatewayError, error_body
+from switchyard.keys import Caller, KeyStore
 from switchyard.providers import (
     AnthropicProvider,
     Delta,
@@ -98,10 +100,13 @@ def sse(payload: dict[str, Any]) -> str:
 
 
 def create_app(
-    settings: Settings | None = None, providers: list[Provider] | None = None
+    settings: Settings | None = None,
+    providers: list[Provider] | None = None,
+    keys: KeyStore | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     registry = Registry(providers if providers is not None else default_providers(settings))
+    store = (keys or KeyStore(settings.database_url)) if settings.require_keys else None
     started = int(time.time())
 
     @asynccontextmanager
@@ -109,10 +114,19 @@ def create_app(
         yield
         for provider in registry.providers:
             await provider.aclose()
+        if store is not None:
+            store.engine.dispose()
 
     app = FastAPI(title="switchyard", version=__version__, lifespan=lifespan)
     app.state.registry = registry
+    app.state.keys = store
     errors.install(app)
+
+    async def current_caller(request: Request) -> Caller | None:
+        """The team and key behind the request; None when keys are turned off."""
+        if store is None:
+            return None
+        return await authenticate(store, request)
 
     def find(model: str) -> Provider:
         provider = registry.get(model)
@@ -142,18 +156,26 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "providers": [p.name for p in registry.providers],
+            "keys": "required" if store is not None else "off",
         }
 
     @app.get("/v1/models")
-    async def list_models() -> ModelList:
+    async def list_models(caller: Caller | None = Depends(current_caller)) -> ModelList:
         return ModelList(
-            data=[ModelCard(id=m, created=started, owned_by=p) for m, p in registry.models()]
+            data=[
+                ModelCard(id=m, created=started, owned_by=p)
+                for m, p in registry.models()
+                if caller is None or caller.may_use(m)
+            ]
         )
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(
-        body: ChatCompletionRequest, response: Response
+        body: ChatCompletionRequest,
+        response: Response,
+        caller: Caller | None = Depends(current_caller),
     ) -> ChatCompletion | StreamingResponse:
+        check_model(caller, body.model)
         provider = find(body.model)
         if body.stream:
             return await stream_chat(provider, body)
@@ -243,7 +265,9 @@ def create_app(
         )
 
     @app.post("/v1/messages", response_model=None)
-    async def messages(request: Request) -> Response:
+    async def messages(
+        request: Request, caller: Caller | None = Depends(current_caller)
+    ) -> Response:
         """Anthropic Messages API, forwarded byte for byte with the gateway's own key."""
         raw = await request.body()
         try:
@@ -252,6 +276,7 @@ def create_app(
             raise GatewayError(400, "The request body must be JSON.") from None
         if not isinstance(body, dict) or not isinstance(body.get("model"), str):
             raise GatewayError(400, "model: Field required", param="model")
+        check_model(caller, body["model"])
         provider = find(body["model"])
         if not isinstance(provider, AnthropicProvider):
             raise GatewayError(

@@ -101,7 +101,7 @@ def test_validation_errors_are_400_in_openai_shape(client: TestClient) -> None:
 
 
 def test_injected_fault_is_a_503_in_openai_shape() -> None:
-    client = TestClient(create_app(Settings(fake_fail_every=2)))
+    client = TestClient(create_app(Settings(require_keys=False, fake_fail_every=2)))
     assert client.post("/v1/chat/completions", json=ask()).status_code == 200
     r = client.post("/v1/chat/completions", json=ask())
     assert r.status_code == 503

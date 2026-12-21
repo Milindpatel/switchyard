@@ -19,7 +19,7 @@ def gateway(upstream: Upstream, api_key: str | None = "sk-gateway") -> TestClien
         models=["gpt-test"],
         transport=upstream.transport(),
     )
-    return TestClient(create_app(Settings(), providers=[provider]))
+    return TestClient(create_app(Settings(require_keys=False), providers=[provider]))
 
 
 def ask(**extra: object) -> dict[str, object]:

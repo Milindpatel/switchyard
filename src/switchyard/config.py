@@ -13,6 +13,10 @@ class Settings(BaseSettings):
 
     request_timeout_s: float = Field(default=120.0, gt=0)
 
+    # Every /v1 call needs a gateway key. Turn off only for local experiments.
+    require_keys: bool = True
+    database_url: str = "sqlite:///./switchyard.db"
+
     # Offline provider, on by default. Set SWITCHYARD_FAKE_MODELS='[]' to turn it off.
     fake_models: list[str] = Field(default_factory=lambda: ["fake-small", "fake-large"])
     fake_latency_ms: int = Field(default=0, ge=0)

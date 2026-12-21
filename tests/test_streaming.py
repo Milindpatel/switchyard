@@ -63,14 +63,14 @@ def test_streamed_and_plain_answers_match(client: TestClient) -> None:
 
 
 def test_failure_before_the_first_byte_is_a_normal_http_error() -> None:
-    client = TestClient(create_app(Settings(fake_fail_every=1)))
+    client = TestClient(create_app(Settings(require_keys=False, fake_fail_every=1)))
     r = client.post("/v1/chat/completions", json=ask(stream=True))
     assert r.status_code == 503
     assert r.json()["error"]["code"] == "provider_unavailable"
 
 
 def test_failure_mid_stream_is_sent_in_the_stream() -> None:
-    client = TestClient(create_app(Settings(fake_fail_after_chunks=2)))
+    client = TestClient(create_app(Settings(require_keys=False, fake_fail_after_chunks=2)))
     r = client.post("/v1/chat/completions", json=ask(stream=True))
     assert r.status_code == 200  # the status line was already sent
     data = events(r.text)

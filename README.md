@@ -8,10 +8,11 @@
 which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
 when that provider breaks, and record tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 and 2 are done:** any OpenAI SDK client, and the
-Anthropic SDK, get answers through it by changing only their base URL, from OpenAI, Anthropic,
-Ollama or a built-in offline provider, streamed or not. Everything, tests included, runs without
-an API key.
+It is being built in milestones. **Milestones 1 to 3 are done:** any OpenAI SDK client, and the
+Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
+Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
+key that belongs to a team, never a provider key, and the team and key decide which models it may
+use. Everything, tests included, runs without a provider API key.
 
 ## Status
 
@@ -19,8 +20,8 @@ an API key.
 |---|---|---|
 | 1 | Proxy skeleton: `/v1/chat/completions`, `/v1/models`, `/healthz`, offline provider, Docker, CI | **done** |
 | 2 | Real providers (OpenAI, Anthropic, Ollama) and streaming; `/v1/messages` pass-through | **done** |
-| 3 | Teams and virtual keys | next |
-| 4 | Rate limits: Redis token buckets per key and team | planned |
+| 3 | Teams and gateway keys, model limits per team and key, `switchyard teams` and `keys` commands | **done** |
+| 4 | Rate limits: Redis token buckets per key and team | next |
 | 5 | Budgets: daily and monthly USD caps per team, reserve then settle | planned |
 | 6 | Routing and failover: aliases, retries, circuit breakers | planned |
 | 7 | Observability: OpenTelemetry, Prometheus, Grafana, alerts | planned |
@@ -32,7 +33,9 @@ an API key.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-switchyard serve                      # http://127.0.0.1:8000
+switchyard teams create search                     # a team, allowed every model
+switchyard keys create search --name citewise      # prints a key once: sy-...
+switchyard serve                                   # http://127.0.0.1:8000
 ```
 
 Then use any OpenAI client:
@@ -40,7 +43,7 @@ Then use any OpenAI client:
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused-until-milestone-3")
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sy-...")
 reply = client.chat.completions.create(
     model="fake-small",
     messages=[{"role": "user", "content": "How long does a canary run?"}],
@@ -53,7 +56,7 @@ For Anthropic models (see Providers below), the Anthropic SDK works the same way
 ```python
 import anthropic
 
-client = anthropic.Anthropic(base_url="http://127.0.0.1:8000", api_key="unused-until-milestone-3")
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8000", api_key="sy-...")
 # or leave the code alone and set ANTHROPIC_BASE_URL=http://127.0.0.1:8000
 ```
 
@@ -62,8 +65,50 @@ With Docker:
 ```bash
 docker build -t switchyard:local .
 docker run -p 8000:8000 switchyard:local
-python scripts/smoke.py --url http://localhost:8000
+docker exec <container> switchyard teams create search
+docker exec <container> switchyard keys create search --quiet
+python scripts/smoke.py --url http://localhost:8000 --key sy-...
 ```
+
+In the image, teams and keys live in SQLite under `/data`; mount a volume there to keep them, or
+set `SWITCHYARD_DATABASE_URL` to PostgreSQL.
+
+## Teams and gateway keys
+
+Callers never see a provider key. Each caller gets a gateway key, which belongs to a team:
+
+```bash
+switchyard teams create search --models fake-small,fake-large      # leave --models out for all
+switchyard keys create search --name citewise                        # shown once
+switchyard keys create search --name nightly-eval --models fake-small --expires-days 30
+switchyard keys list --team search
+switchyard keys revoke sy-AbCd1234                                   # by the prefix in the list
+switchyard teams set-models search --all
+```
+
+- **Either header works.** OpenAI SDKs send the key as `Authorization: Bearer`, the Anthropic
+  SDK as `x-api-key`. On `/v1/messages` the gateway swaps it for its own Anthropic key, so a
+  gateway key never reaches a provider.
+- **Model limits narrow, never widen.** A team can be limited to some models, and a key to a
+  subset of its team's. `/v1/models` lists only what the key may use, and any other model is a
+  `403`, even one the gateway doesn't serve, so a restricted key learns nothing about the rest.
+- **Only a hash is stored.** A key is `sy-` plus 256 random bits, printed once at creation. The
+  database keeps its SHA-256 and the first 11 characters, which `keys list` shows so people can
+  tell keys apart. A fast hash is the right choice for a random key: there is no weak password
+  for a slow hash to protect, and every request pays for the lookup.
+- **Revocation is immediate.** Each request checks the database, so a revoked or expired key
+  fails on its next call. Unknown, revoked and expired keys get the same `401`, so nobody can
+  probe which keys exist. `last_used_at` is written at most once a minute per key.
+- **Teams are where limits will live.** Rate limits (milestone 4) and budgets (milestone 5) attach
+  to the same team and key records.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SWITCHYARD_DATABASE_URL` | `sqlite:///./switchyard.db` | SQLite, or `postgresql+psycopg://user:pass@host/db` |
+| `SWITCHYARD_REQUIRE_KEYS` | `true` | Set `false` only for local experiments: every caller is then unrestricted |
+
+Tables are created at start-up. There are no migrations yet, because no table has changed since
+it was first created; they arrive with the first change.
 
 ## Providers
 
@@ -94,7 +139,8 @@ fallbacks arrive in milestone 6.
 | `GET` | `/v1/models` | Every model the gateway serves, and which provider owns it |
 | `GET` | `/healthz` | Liveness, version and configured providers |
 
-Every response carries `x-request-id` (the caller's, if it sent one) and answers carry
+Every `/v1` call needs a gateway key; `/healthz` does not. Every response carries
+`x-request-id` (the caller's, if it sent one) and answers carry
 `x-switchyard-provider`. `/v1/messages` answers errors in the Anthropic shape and everything else
 in the OpenAI shape, so both SDKs raise their usual exception types.
 
@@ -132,6 +178,9 @@ stream, as OpenAI sends it, and the SDK raises it; the gateway never retries a h
 
 | What happened | Status | `code` |
 |---|---|---|
+| No gateway key | `401` | `missing_api_key` |
+| Unknown, revoked or expired gateway key | `401` | `invalid_api_key` |
+| Key may not use the model | `403` | `model_not_allowed` |
 | Unknown model | `404` | `model_not_found` |
 | Invalid request | `400` | none |
 | Provider rejects the request | `400` | `provider_rejected`, with the provider's message |
@@ -164,7 +213,7 @@ schedule, so failure tests never flake.
 ```bash
 ruff check . && ruff format --check .
 mypy                     # strict
-pytest                   # 68 tests
+pytest                   # 96 tests; 117 with SWITCHYARD_TEST_DATABASE_URL set
 ```
 
 Provider adapters are tested through `httpx.MockTransport` with responses in each API's
@@ -173,22 +222,26 @@ documented shape, so no test needs a key or the network. The tests check what th
 reasons and every error class, and how streams behave when the provider fails before and after
 the first byte. Both real SDKs drive the gateway: `openai` for plain and streamed completions
 against OpenAI-style, Anthropic and offline providers, and `anthropic` for `messages.create` and
-`messages.stream` through the pass-through.
+`messages.stream` through the pass-through, including their own exception types for a missing,
+wrong or restricted key. The key store tests and the HTTP key tests run on SQLite and, when
+`SWITCHYARD_TEST_DATABASE_URL` points at PostgreSQL, on PostgreSQL too.
 
-CI runs all of that on Python 3.12 and 3.13, then builds the image, fails if its files grow past
-200 MB, starts the container, waits for its health check and runs `scripts/smoke.py` with the
-stock OpenAI SDK.
+CI runs all of that on Python 3.12 and 3.13 against a PostgreSQL 17 service, then builds the image, fails if its files grow past
+200 MB, starts the container, waits for its health check, creates a team and a key inside it with the
+`switchyard` command, and runs `scripts/smoke.py` with the stock OpenAI SDK.
 
 ## What was and wasn't run
 
-Run in December 2026 (Python 3.13, Docker 29.10):
+Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17):
 
-- Lint, strict type-check and the 68 tests.
-- The Docker build. The image holds 152 MB of files (234 MB per `docker image ls`), runs as a
-  non-root user, reports healthy 1.6 to 3.3 s after `docker run` and used 43 to 61 MiB of
-  memory at idle.
-- `scripts/smoke.py` with the stock OpenAI SDK against the running container, plain and
-  streamed.
+- Lint, strict type-check and the 117 tests, on SQLite and PostgreSQL.
+- The Docker build. Milestone 3 added SQLAlchemy and the PostgreSQL driver, so the image now
+  holds 184 MB of files (278 MB per `docker image ls`), under the 200 MB budget CI enforces. It
+  runs as a non-root user, reports healthy 1.6 to 3.3 s after `docker run` and used about
+  60 MiB of memory at idle.
+- `scripts/smoke.py` with the stock OpenAI SDK against the running container, with a key made
+  by `switchyard keys create` inside it, plain and streamed, plus a wrong key refused with `401`.
+- The same image against PostgreSQL instead of SQLite, and keys kept across a container restart.
 - GitHub Actions on every push.
 
 Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The

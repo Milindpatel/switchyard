@@ -1,9 +1,10 @@
 """Point a stock OpenAI SDK client at a running gateway and check the answers.
 
-python scripts/smoke.py --url http://localhost:8000
+python scripts/smoke.py --url http://localhost:8000 --key sy-...
 """
 
 import argparse
+import os
 import sys
 
 import openai
@@ -12,9 +13,18 @@ import openai
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://localhost:8000")
+    parser.add_argument("--key", default=os.environ.get("SWITCHYARD_KEY", ""))
     args = parser.parse_args()
 
-    sdk = openai.OpenAI(base_url=f"{args.url}/v1", api_key="unused-until-milestone-3")
+    try:
+        openai.OpenAI(base_url=f"{args.url}/v1", api_key="sy-wrong", max_retries=0).models.list()
+    except openai.AuthenticationError:
+        print("wrong key: 401 as expected")
+    else:
+        print("a wrong key was accepted", file=sys.stderr)
+        return 1
+
+    sdk = openai.OpenAI(base_url=f"{args.url}/v1", api_key=args.key)
     models = sorted(m.id for m in sdk.models.list())
     print(f"models: {', '.join(models)}")
     for model in models:

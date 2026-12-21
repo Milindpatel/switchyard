@@ -5,7 +5,7 @@ from switchyard.config import Settings
 
 
 def test_only_the_offline_provider_by_default() -> None:
-    assert [p.name for p in default_providers(Settings())] == ["fake"]
+    assert [p.name for p in default_providers(Settings(require_keys=False))] == ["fake"]
 
 
 def test_providers_turn_on_when_their_models_are_listed() -> None:
@@ -31,5 +31,5 @@ def test_models_without_a_key_stop_startup(provider: str) -> None:
 def test_settings_read_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SWITCHYARD_OLLAMA_MODELS", '["llama-a","llama-b"]')
     monkeypatch.setenv("SWITCHYARD_FAKE_MODELS", "[]")
-    providers = default_providers(Settings())
+    providers = default_providers(Settings(require_keys=False))
     assert [(p.name, p.models()) for p in providers] == [("ollama", ["llama-a", "llama-b"])]

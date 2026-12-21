@@ -29,11 +29,15 @@ RUN find /opt/venv -name '*.so*' -type f -exec strip --strip-unneeded {} + \
 
 # ---- runtime ------------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE} AS runtime
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:${PATH}"
-RUN useradd --create-home --uid 10001 switchyard
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:${PATH}" \
+    SWITCHYARD_DATABASE_URL=sqlite:////data/switchyard.db
+RUN useradd --create-home --uid 10001 switchyard \
+    && mkdir /data && chown switchyard:switchyard /data
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 USER switchyard
+# Teams and keys live here when no PostgreSQL URL is given. Mount a volume to keep them.
+VOLUME /data
 
 EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --start-interval=1s --retries=5 \
