@@ -1,6 +1,7 @@
 """Command line: run the gateway, and manage teams and gateway keys."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import NoReturn
 
 import typer
@@ -9,6 +10,7 @@ import uvicorn
 from switchyard import __version__
 from switchyard.config import Settings
 from switchyard.keys import KeyStore, NotFound
+from switchyard.pricing import PriceTable
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 teams = typer.Typer(no_args_is_help=True, help="Create and list teams.")
@@ -108,11 +110,67 @@ def teams_set_limits(name: str, rpm: int | None = RPM, tpm: int | None = TPM) ->
     typer.echo(f"team {name}: rpm={show(team.rpm)} tpm={show(team.tpm)}")
 
 
+def money(value: str | None, current: Decimal | None) -> Decimal | None:
+    """CLI budget options: left out keeps the current value, 0 removes the cap."""
+    if value is None:
+        return current
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        fail(f"not an amount in dollars: {value!r}")
+    if amount < 0:
+        fail("a budget can't be negative")
+    if amount == 0:
+        return None
+    cents = amount.quantize(Decimal("0.01"))
+    if cents != amount:
+        fail(f"budgets are in whole cents: {value!r}")
+    return cents
+
+
+def show_money(value: Decimal | None) -> str:
+    return "none" if value is None else f"${value:.2f}"
+
+
+@teams.command("set-budget")
+def teams_set_budget(
+    name: str,
+    daily: str | None = typer.Option(None, help="US dollars per UTC day. 0 removes the cap."),
+    monthly: str | None = typer.Option(
+        None, help="US dollars per UTC calendar month. 0 removes the cap."
+    ),
+    alert_percent: int | None = typer.Option(
+        None, min=0, max=100, help="Log a warning at this share of a budget. 0 turns it off."
+    ),
+) -> None:
+    """Change a team's spending caps. Options left out stay as they are."""
+    keys_ = store()
+    try:
+        team = keys_.get_team(name)
+        alert = team.budget_alert_percent if alert_percent is None else (alert_percent or None)
+        team = keys_.set_team_budget(
+            name,
+            daily=money(daily, team.daily_budget_usd),
+            monthly=money(monthly, team.monthly_budget_usd),
+            alert_percent=alert,
+        )
+    except NotFound as exc:
+        fail(str(exc))
+    typer.echo(
+        f"team {name}: daily={show_money(team.daily_budget_usd)} "
+        f"monthly={show_money(team.monthly_budget_usd)} alert={show(team.budget_alert_percent)}%"
+    )
+
+
 @teams.command("list")
 def teams_list() -> None:
     for team in store().list_teams():
         allowed = ",".join(team.allowed_models) if team.allowed_models is not None else "all"
-        typer.echo(f"{team.name}\tmodels={allowed}\trpm={show(team.rpm)}\ttpm={show(team.tpm)}")
+        typer.echo(
+            f"{team.name}\tmodels={allowed}\trpm={show(team.rpm)}\ttpm={show(team.tpm)}"
+            f"\tdaily={show_money(team.daily_budget_usd)}"
+            f"\tmonthly={show_money(team.monthly_budget_usd)}"
+        )
 
 
 @keys.command("create")
@@ -185,3 +243,43 @@ def keys_revoke(prefix: str) -> None:
     except NotFound as exc:
         fail(str(exc))
     typer.echo(f"revoked {prefix}")
+
+
+@app.command()
+def spend(
+    team: str | None = typer.Option(None, help="Only this team."),
+    days: int = typer.Option(7, min=1, help="How many UTC days back, today included."),
+) -> None:
+    """Spend per day, team and model, from the usage record. For chargeback."""
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        rows = store().spend_report(today - timedelta(days=days - 1), team)
+    except NotFound as exc:
+        fail(str(exc))
+    if not rows:
+        typer.echo("no usage in that period")
+        return
+    typer.echo("day\tteam\tmodel\tcalls\ttokens\tcost_usd")
+    for row in rows:
+        unpriced = f" ({row.unpriced_calls} unpriced)" if row.unpriced_calls else ""
+        typer.echo(
+            f"{row.day.isoformat()}\t{row.team}\t{row.model}\t{row.calls}\t{row.tokens}"
+            f"\t{row.cost:.6f}{unpriced}"
+        )
+    total = sum((row.cost for row in rows), Decimal(0))
+    typer.echo(
+        f"total\t\t\t{sum(r.calls for r in rows)}\t{sum(r.tokens for r in rows)}\t{total:.6f}"
+    )
+
+
+@app.command()
+def prices() -> None:
+    """The price table in use (US dollars per million tokens)."""
+    table = PriceTable.load(Settings().prices_file)
+    typer.echo("model\tinput\toutput\tcache_read\tcache_write")
+    for model, price in sorted(table.prices.items()):
+        typer.echo(
+            f"{model}\t{price.input}\t{price.output}"
+            f"\t{price.cache_read if price.cache_read is not None else price.input}"
+            f"\t{price.cache_write if price.cache_write is not None else price.input}"
+        )

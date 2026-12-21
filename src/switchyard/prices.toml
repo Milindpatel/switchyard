@@ -1,0 +1,22 @@
+# Prices in US dollars per million tokens, used to cost every call and enforce team budgets.
+#
+# This bundled file prices only the offline models. For real providers, copy it, add each model
+# you serve with its current list price from the provider's pricing page, and point
+# SWITCHYARD_PRICES_FILE at your copy. Prices change, so treat this as configuration to review.
+#
+# A team with a budget can only use models listed here, since an unpriced call can't be counted.
+#
+# input        fresh prompt tokens
+# output       completion tokens
+# cache_read   prompt tokens served from a prompt cache (defaults to input)
+# cache_write  prompt tokens written to a prompt cache (defaults to input)
+
+[models."fake-small"]
+input = 1.00
+output = 2.00
+
+[models."fake-large"]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+cache_write = 6.25

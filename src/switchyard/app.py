@@ -14,10 +14,13 @@ from fastapi.responses import StreamingResponse
 
 from switchyard import __version__, errors
 from switchyard.auth import authenticate, check_model
+from switchyard.budgets import BudgetGuard
 from switchyard.config import Settings
 from switchyard.errors import GatewayError, error_body
 from switchyard.keys import Caller, KeyStore
-from switchyard.limits import Permit, RateLimiter, make_redis
+from switchyard.limits import RateLimiter, make_redis
+from switchyard.meter import Meter, Ticket
+from switchyard.pricing import PriceTable
 from switchyard.providers import (
     AnthropicProvider,
     Delta,
@@ -27,7 +30,7 @@ from switchyard.providers import (
     ProviderError,
     StreamUsage,
 )
-from switchyard.providers.anthropic import StreamUsageTap, passthrough_headers, usage_total
+from switchyard.providers.anthropic import StreamUsageTap, passthrough_headers, token_usage
 from switchyard.providers.http import error_for_status
 from switchyard.registry import Registry
 from switchyard.schemas import (
@@ -39,7 +42,7 @@ from switchyard.schemas import (
     ModelList,
     Usage,
 )
-from switchyard.tokens import estimate_body, estimate_prompt
+from switchyard.tokens import TokenUsage, estimate_body, estimate_prompt
 
 REQUEST_ID_HEADER = "x-request-id"
 PROVIDER_HEADER = "x-switchyard-provider"
@@ -106,6 +109,7 @@ def create_app(
     providers: list[Provider] | None = None,
     keys: KeyStore | None = None,
     limiter: RateLimiter | None = None,
+    budgets: BudgetGuard | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     registry = Registry(providers if providers is not None else default_providers(settings))
@@ -122,6 +126,15 @@ def create_app(
         )
         limiter = RateLimiter(redis, fail_open=settings.rate_limit_fail_open)
     limits = limiter
+    prices = PriceTable.load(settings.prices_file)
+    if budgets is None:
+        budgets = BudgetGuard(
+            limits.redis,
+            store,
+            prices,
+            default_output_tokens=settings.budget_default_output_tokens,
+        )
+    meter = Meter(limits, budgets, budgets.prices, store)
     started = int(time.time())
 
     @asynccontextmanager
@@ -194,18 +207,28 @@ def create_app(
     ) -> ChatCompletion | StreamingResponse:
         check_model(caller, body.model)
         provider = find(body.model)
-        permit = await limits.acquire(caller, estimate_prompt(body))
+        ticket = await meter.start(
+            caller, provider.name, body.model, estimate_prompt(body), body.token_limit()
+        )
         if body.stream:
-            return await stream_chat(provider, body, permit)
+            return await stream_chat(provider, body, ticket)
 
         try:
             result = await provider.complete(body)
         except BaseException:
-            await permit.settle(0)
+            await ticket.refund()
             raise
-        await permit.settle(result.prompt_tokens + result.completion_tokens)
+        await ticket.finish(
+            TokenUsage(
+                prompt=result.prompt_tokens,
+                completion=result.completion_tokens,
+                cache_read=result.cache_read_tokens,
+                cache_write=result.cache_write_tokens,
+            ),
+            result.model,
+        )
         response.headers[PROVIDER_HEADER] = provider.name
-        response.headers.update(permit.headers)
+        response.headers.update(ticket.headers)
         return ChatCompletion(
             id=f"chatcmpl-{uuid.uuid4().hex}",
             created=int(time.time()),
@@ -225,7 +248,7 @@ def create_app(
         )
 
     async def stream_chat(
-        provider: Provider, body: ChatCompletionRequest, permit: Permit
+        provider: Provider, body: ChatCompletionRequest, ticket: Ticket
     ) -> StreamingResponse:
         events = provider.stream(body)
         # Wait for the provider's first event before answering. A provider that fails before
@@ -236,7 +259,7 @@ def create_app(
             first = None
         except BaseException:
             await events.aclose()
-            await permit.settle(0)
+            await ticket.refund()
             raise
 
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
@@ -270,8 +293,16 @@ def create_app(
                 return
             finally:
                 await events.aclose()
-                spent = usage.prompt_tokens + usage.completion_tokens if usage else None
-                await permit.settle(spent if spent is not None else permit.reserved)
+                if usage is None:
+                    await ticket.keep()
+                else:
+                    tokens = TokenUsage(
+                        prompt=usage.prompt_tokens,
+                        completion=usage.completion_tokens,
+                        cache_read=usage.cache_read_tokens,
+                        cache_write=usage.cache_write_tokens,
+                    )
+                    await ticket.finish(tokens, usage.model)
             if include_usage and usage is not None:
                 yield sse(
                     {
@@ -292,7 +323,7 @@ def create_app(
         return StreamingResponse(
             relay(),
             media_type="text/event-stream",
-            headers={PROVIDER_HEADER: provider.name, **permit.headers},
+            headers={PROVIDER_HEADER: provider.name, **ticket.headers},
         )
 
     @app.post("/v1/messages", response_model=None)
@@ -317,37 +348,46 @@ def create_app(
                 param="model",
             )
         headers = passthrough_headers(request.headers)
-        permit = await limits.acquire(caller, estimate_body(raw))
+        max_tokens = body.get("max_tokens")
+        ticket = await meter.start(
+            caller,
+            provider.name,
+            body["model"],
+            estimate_body(raw),
+            max_tokens if isinstance(max_tokens, int) else None,
+        )
 
         if not body.get("stream"):
             try:
                 upstream = await provider.forward(raw, headers)
             except BaseException:
-                await permit.settle(0)
+                await ticket.refund()
                 raise
             if upstream.status_code != 200:
-                await permit.settle(0)
+                await ticket.refund()
                 return upstream_error(provider, upstream)
             try:
-                spent = usage_total(upstream.json().get("usage") or {})
+                answer = upstream.json()
+                usage = token_usage(answer.get("usage") or {})
             except (ValueError, AttributeError):
-                spent = permit.reserved
-            await permit.settle(spent)
+                await ticket.keep()
+            else:
+                await ticket.finish(usage, answer.get("model"))
             return Response(
                 upstream.content,
                 media_type="application/json",
-                headers={PROVIDER_HEADER: provider.name, **permit.headers},
+                headers={PROVIDER_HEADER: provider.name, **ticket.headers},
             )
 
         try:
             upstream = await provider.open_stream(raw, headers)
         except BaseException:
-            await permit.settle(0)
+            await ticket.refund()
             raise
         if upstream.status_code != 200:
             await upstream.aread()
             await upstream.aclose()
-            await permit.settle(0)
+            await ticket.refund()
             return upstream_error(provider, upstream)
         tap = StreamUsageTap()
 
@@ -366,12 +406,15 @@ def create_app(
                 yield f"event: error\ndata: {json.dumps(error)}\n\n".encode()
             finally:
                 await upstream.aclose()
-                await permit.settle(tap.total if tap.seen else permit.reserved)
+                if tap.finished:
+                    await ticket.finish(tap.usage, tap.model)
+                else:
+                    await ticket.keep()
 
         return StreamingResponse(
             relay(),
             media_type="text/event-stream",
-            headers={PROVIDER_HEADER: provider.name, **permit.headers},
+            headers={PROVIDER_HEADER: provider.name, **ticket.headers},
         )
 
     def upstream_error(provider: AnthropicProvider, upstream: httpx.Response) -> Response:

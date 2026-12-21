@@ -11,6 +11,12 @@ from switchyard.providers.http import error_for_status, iter_sse, transport_erro
 from switchyard.schemas import ChatCompletionRequest
 
 
+def cached_tokens(usage: dict[str, Any]) -> int:
+    """OpenAI reports cache hits inside prompt_tokens, in prompt_tokens_details."""
+    details = usage.get("prompt_tokens_details") or {}
+    return int(details.get("cached_tokens") or 0)
+
+
 class OpenAICompatibleProvider:
     """Forwards the request nearly as is: the caller's extra fields (tools, seed, response_format)
     reach the provider untouched, and tool calls in the answer come back untouched."""
@@ -67,6 +73,7 @@ class OpenAICompatibleProvider:
             text=message.get("content"),
             tool_calls=message.get("tool_calls"),
             finish_reason=choice.get("finish_reason") or "stop",
+            cache_read_tokens=cached_tokens(usage),
         )
 
     async def stream(self, request: ChatCompletionRequest) -> AsyncGenerator[StreamEvent, None]:
@@ -103,6 +110,7 @@ class OpenAICompatibleProvider:
                 model=model,
                 prompt_tokens=int(usage.get("prompt_tokens", 0)),
                 completion_tokens=int(usage.get("completion_tokens", 0)),
+                cache_read_tokens=cached_tokens(usage),
             )
         finally:
             await response.aclose()

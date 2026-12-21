@@ -7,14 +7,16 @@ hang off the same team.
 
 import hashlib
 import secrets
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
-from switchyard.db import ApiKey, Team, make_engine, migrate, now
+from switchyard.db import ApiKey, Team, UsageEvent, make_engine, migrate, now
 
 KEY_PREFIX = "sy-"
 VISIBLE_CHARS = 8  # after "sy-": enough to tell keys apart, far too few to guess the rest
@@ -58,6 +60,10 @@ class Caller:
     team_tpm: int | None = None
     key_rpm: int | None = None
     key_tpm: int | None = None
+    # Team spending caps in US dollars; None means no cap.
+    daily_budget: Decimal | None = None
+    monthly_budget: Decimal | None = None
+    budget_alert_percent: int | None = None
 
     def may_use(self, model: str) -> bool:
         return self.allowed_models is None or model in self.allowed_models
@@ -107,6 +113,22 @@ class KeyStore:
         with self.session() as s:
             team = self._team(s, name)
             team.rpm, team.tpm = rpm, tpm
+            s.commit()
+            return team
+
+    def set_team_budget(
+        self,
+        name: str,
+        *,
+        daily: Decimal | None,
+        monthly: Decimal | None,
+        alert_percent: int | None,
+    ) -> Team:
+        """Set all three exactly; None removes a cap or the alert."""
+        with self.session() as s:
+            team = self._team(s, name)
+            team.daily_budget_usd, team.monthly_budget_usd = daily, monthly
+            team.budget_alert_percent = alert_percent
             s.commit()
             return team
 
@@ -195,6 +217,46 @@ class KeyStore:
                 s.commit()
             return record
 
+    # ---- spend -------------------------------------------------------------------------
+
+    def record_usage(self, event: UsageEvent) -> None:
+        with self.session() as s:
+            s.add(event)
+            s.commit()
+
+    def spend_since(self, team_id: int, start: datetime) -> Decimal:
+        """Priced spend from `start` until now. Seeds the Redis counters after a restart."""
+        with self.session() as s:
+            total = s.scalar(
+                select(func.coalesce(func.sum(UsageEvent.cost_usd), 0)).where(
+                    UsageEvent.team_id == team_id, UsageEvent.at >= start
+                )
+            )
+        return Decimal(str(total or 0))
+
+    def spend_report(self, since: datetime, team: str | None = None) -> list["SpendRow"]:
+        """Spend per UTC day, team and model, newest day first."""
+        with self.session() as s:
+            query = (
+                select(UsageEvent, Team.name)
+                .join(Team, Team.id == UsageEvent.team_id)
+                .where(UsageEvent.at >= since)
+            )
+            if team is not None:
+                query = query.where(UsageEvent.team_id == self._team(s, team).id)
+            rows = s.execute(query).all()
+        groups: dict[tuple[date, str, str], SpendRow] = defaultdict(SpendRow.empty)
+        for event, team_name in rows:
+            row = groups[(event.at.date(), team_name, event.model)]
+            row.day, row.team, row.model = event.at.date(), team_name, event.model
+            row.calls += 1
+            row.tokens += event.prompt_tokens + event.completion_tokens
+            if event.cost_usd is None:
+                row.unpriced_calls += 1
+            else:
+                row.cost += event.cost_usd
+        return sorted(groups.values(), key=lambda r: (-r.day.toordinal(), r.team, r.model))
+
     # ---- per request ---------------------------------------------------------------------
 
     def authenticate(self, raw: str, at: datetime | None = None) -> Caller | None:
@@ -228,4 +290,22 @@ class KeyStore:
                 team_tpm=record.team.tpm,
                 key_rpm=record.rpm,
                 key_tpm=record.tpm,
+                daily_budget=record.team.daily_budget_usd,
+                monthly_budget=record.team.monthly_budget_usd,
+                budget_alert_percent=record.team.budget_alert_percent,
             )
+
+
+@dataclass
+class SpendRow:
+    day: date
+    team: str
+    model: str
+    calls: int = 0
+    tokens: int = 0
+    cost: Decimal = Decimal(0)
+    unpriced_calls: int = 0
+
+    @classmethod
+    def empty(cls) -> "SpendRow":
+        return cls(day=date.min, team="", model="")

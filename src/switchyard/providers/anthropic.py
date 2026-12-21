@@ -16,6 +16,7 @@ import httpx
 from switchyard.providers.base import Completion, Delta, ProviderError, StreamEvent, StreamUsage
 from switchyard.providers.http import error_for_status, iter_sse, transport_errors
 from switchyard.schemas import ChatCompletionRequest
+from switchyard.tokens import TokenUsage
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -104,8 +105,13 @@ def to_messages_request(request: ChatCompletionRequest, default_max_tokens: int)
     return body
 
 
-def usage_total(usage: Mapping[str, Any]) -> int:
-    return input_tokens(usage) + int(usage.get("output_tokens") or 0)
+def token_usage(usage: Mapping[str, Any]) -> TokenUsage:
+    return TokenUsage(
+        prompt=input_tokens(usage),
+        completion=int(usage.get("output_tokens") or 0),
+        cache_read=int(usage.get("cache_read_input_tokens") or 0),
+        cache_write=int(usage.get("cache_creation_input_tokens") or 0),
+    )
 
 
 class StreamUsageTap:
@@ -113,13 +119,10 @@ class StreamUsageTap:
 
     def __init__(self) -> None:
         self._buffer = b""
-        self.prompt = 0
-        self.output = 0
+        self.usage = TokenUsage()
+        self.model: str | None = None
         self.seen = False
-
-    @property
-    def total(self) -> int:
-        return self.prompt + self.output
+        self.finished = False  # saw the final usage, so the count is complete
 
     def feed(self, chunk: bytes) -> None:
         self._buffer += chunk
@@ -137,14 +140,24 @@ class StreamUsageTap:
         if not isinstance(data, dict):
             return
         if data.get("type") == "message_start":
-            usage = (data.get("message") or {}).get("usage") or {}
+            message = data.get("message") or {}
+            self.model = message.get("model") or self.model
+            usage = message.get("usage") or {}
         elif data.get("type") == "message_delta":
             usage = data.get("usage") or {}
+            self.finished = True
         else:
             return
         self.seen = True
-        self.prompt = max(self.prompt, input_tokens(usage))
-        self.output = max(self.output, int(usage.get("output_tokens") or 0))
+        # Counts in message_delta are cumulative, so the larger value is the latest.
+        new = token_usage(usage)
+        old = self.usage
+        self.usage = TokenUsage(
+            prompt=max(old.prompt, new.prompt),
+            completion=max(old.completion, new.completion),
+            cache_read=max(old.cache_read, new.cache_read),
+            cache_write=max(old.cache_write, new.cache_write),
+        )
 
 
 class AnthropicProvider:
@@ -189,13 +202,15 @@ class AnthropicProvider:
             for block in data.get("content", [])
             if block.get("type") == "text"
         )
-        usage = data.get("usage") or {}
+        usage = token_usage(data.get("usage") or {})
         return Completion(
             model=data.get("model") or request.model,
-            prompt_tokens=input_tokens(usage),
-            completion_tokens=int(usage.get("output_tokens") or 0),
+            prompt_tokens=usage.prompt,
+            completion_tokens=usage.completion,
             text=text,
             finish_reason=STOP_REASONS.get(data.get("stop_reason") or "", "stop"),
+            cache_read_tokens=usage.cache_read,
+            cache_write_tokens=usage.cache_write,
         )
 
     async def stream(self, request: ChatCompletionRequest) -> AsyncGenerator[StreamEvent, None]:
@@ -208,7 +223,8 @@ class AnthropicProvider:
             if response.status_code != 200:
                 await response.aread()
                 raise error_for_status(self.name, response)
-            model, prompt, output, finish = request.model, 0, 0, "stop"
+            model, finish = request.model, "stop"
+            prompt = output = cache_read = cache_write = 0
             with transport_errors(self.name):
                 async for event, raw in iter_sse(response):
                     data = json.loads(raw)
@@ -216,8 +232,9 @@ class AnthropicProvider:
                     if kind == "message_start":
                         message = data.get("message") or {}
                         model = message.get("model") or model
-                        prompt = input_tokens(message.get("usage") or {})
-                        output = int((message.get("usage") or {}).get("output_tokens") or 0)
+                        start = token_usage(message.get("usage") or {})
+                        prompt, output = start.prompt, start.completion
+                        cache_read, cache_write = start.cache_read, start.cache_write
                     elif kind == "content_block_delta":
                         delta = data.get("delta") or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
@@ -226,9 +243,11 @@ class AnthropicProvider:
                         reason = (data.get("delta") or {}).get("stop_reason")
                         if reason:
                             finish = STOP_REASONS.get(reason, "stop")
-                        usage = data.get("usage") or {}
-                        output = int(usage.get("output_tokens") or output)
-                        prompt = max(prompt, input_tokens(usage))
+                        delta_usage = token_usage(data.get("usage") or {})
+                        output = delta_usage.completion or output
+                        prompt = max(prompt, delta_usage.prompt)
+                        cache_read = max(cache_read, delta_usage.cache_read)
+                        cache_write = max(cache_write, delta_usage.cache_write)
                     elif kind == "error":
                         error = data.get("error") or {}
                         overloaded = error.get("type") == "overloaded_error"
@@ -241,7 +260,13 @@ class AnthropicProvider:
                     elif kind == "message_stop":
                         break
             yield Delta({}, finish)
-            yield StreamUsage(model=model, prompt_tokens=prompt, completion_tokens=output)
+            yield StreamUsage(
+                model=model,
+                prompt_tokens=prompt,
+                completion_tokens=output,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+            )
         finally:
             await response.aclose()
 

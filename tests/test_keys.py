@@ -103,3 +103,39 @@ def test_list_keys_by_team(store: KeyStore) -> None:
 def test_narrow(team: list[str] | None, key: list[str] | None, expected: set[str] | None) -> None:
     result = narrow(team, key)
     assert (result is None) if expected is None else (result == frozenset(expected))
+
+
+def test_spend_report_groups_by_day_team_and_model(store: KeyStore) -> None:
+    from decimal import Decimal
+
+    from switchyard.db import UsageEvent
+
+    team = store.create_team("search")
+    _, key = store.create_key("search")
+    day = now().replace(hour=12)
+    for at, model, cost in [
+        (day, "a", Decimal("0.5")),
+        (day, "a", Decimal("0.25")),
+        (day, "b", None),
+        (day - timedelta(days=1), "a", Decimal("1")),
+    ]:
+        store.record_usage(
+            UsageEvent(
+                at=at,
+                team_id=team.id,
+                key_id=key.id,
+                model=model,
+                provider="fake",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=cost,
+            )
+        )
+    rows = store.spend_report(day - timedelta(days=7))
+    assert [(r.day, r.model, r.calls, r.tokens, r.cost, r.unpriced_calls) for r in rows] == [
+        (day.date(), "a", 2, 30, Decimal("0.75"), 0),
+        (day.date(), "b", 1, 15, Decimal(0), 1),
+        ((day - timedelta(days=1)).date(), "a", 1, 15, Decimal(1), 0),
+    ]
+    assert store.spend_since(team.id, day.replace(hour=0)) == Decimal("0.75")
+    assert store.spend_report(day, "search")[0].team == "search"

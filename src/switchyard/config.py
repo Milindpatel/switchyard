@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     redis_max_connections: int = Field(default=100, ge=1)
     redis_timeout_s: float = Field(default=1.0, gt=0)
 
+    # USD per million tokens for each model (TOML). Unset uses the bundled file, which prices
+    # only the offline models.
+    prices_file: str | None = None
+    # Output reserved against a budget when a call sets no max_tokens.
+    budget_default_output_tokens: int = Field(default=1024, ge=1)
+
     # Offline provider, on by default. Set SWITCHYARD_FAKE_MODELS='[]' to turn it off.
     fake_models: list[str] = Field(default_factory=lambda: ["fake-small", "fake-large"])
     fake_latency_ms: int = Field(default=0, ge=0)

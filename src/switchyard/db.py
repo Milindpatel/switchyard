@@ -5,6 +5,7 @@ switchyard/migrations, so an upgrade needs no separate step.
 """
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, ClassVar
 
 from alembic import command
@@ -14,6 +15,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     TypeDecorator,
     create_engine,
@@ -61,6 +63,11 @@ class Team(Base):
     # Requests and tokens per minute for the whole team. None means no limit.
     rpm: Mapped[int | None] = mapped_column(Integer, default=None)
     tpm: Mapped[int | None] = mapped_column(Integer, default=None)
+    # Spending caps in US dollars per UTC day and per UTC calendar month. None means no cap.
+    daily_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), default=None)
+    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), default=None)
+    # Log a warning once a period when spend crosses this share of a budget.
+    budget_alert_percent: Mapped[int | None] = mapped_column(Integer, default=None)
 
     keys: Mapped[list["ApiKey"]] = relationship(back_populates="team")
 
@@ -86,6 +93,25 @@ class ApiKey(Base):
     tpm: Mapped[int | None] = mapped_column(Integer, default=None)
 
     team: Mapped[Team] = relationship(back_populates="keys")
+
+
+class UsageEvent(Base):
+    """One row per completed call: the record behind chargeback and spend reports."""
+
+    __tablename__ = "usage_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime] = mapped_column(default=now, index=True)
+    team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"), index=True)
+    key_id: Mapped[int] = mapped_column(ForeignKey("api_keys.id"))
+    model: Mapped[str] = mapped_column(String(128))  # the model that answered
+    provider: Mapped[str] = mapped_column(String(32))
+    prompt_tokens: Mapped[int] = mapped_column(Integer)
+    completion_tokens: Mapped[int] = mapped_column(Integer)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    # None when the model has no price in the table.
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8), default=None)
 
 
 def make_engine(url: str) -> Engine:

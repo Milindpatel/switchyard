@@ -91,6 +91,23 @@ jobs:
           done
           echo "4 calls at 3 a minute:$codes" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$codes" = " 200 200 200 429"
+      - name: Budget holds through the real stack
+        run: |
+          # fake-large is priced at $5 in and $25 out per million tokens in the bundled table.
+          # A call reserves its prompt plus max_tokens of output: 300 tokens reserves about
+          # $0.0075, which fits a $0.01 budget; 1000 reserves $0.025, which can't.
+          docker compose exec -T gateway switchyard teams create capped
+          docker compose exec -T gateway switchyard teams set-budget capped --daily 0.01
+          key=$(docker compose exec -T gateway switchyard keys create capped --quiet)
+          codes=""
+          for max_tokens in 300 1000; do
+            codes="$codes $(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/v1/chat/completions \
+              -H "Authorization: Bearer $key" -H 'content-type: application/json' \
+              -d "{\"model\":\"fake-large\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":$max_tokens}")"
+          done
+          echo "max_tokens 300 then 1000 on a \$0.01 daily budget:$codes" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$codes" = " 200 402"
+          docker compose exec -T gateway switchyard spend --team capped | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Container logs
         if: failure()
         run: docker compose logs

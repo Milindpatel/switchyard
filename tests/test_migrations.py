@@ -33,7 +33,7 @@ def version(url: str) -> str:
 
 def test_a_new_database_is_at_the_latest_revision(url: str) -> None:
     KeyStore(url).engine.dispose()
-    assert version(url) == "0002"
+    assert version(url) == "0003"
 
 
 def test_a_milestone_3_database_is_upgraded_with_its_keys(url: str) -> None:
@@ -60,7 +60,7 @@ def test_a_milestone_3_database_is_upgraded_with_its_keys(url: str) -> None:
     engine.dispose()
 
     store = KeyStore(url)
-    assert version(url) == "0002"
+    assert version(url) == "0003"
     columns = {c["name"] for c in inspect(store.engine).get_columns("teams")}
     assert {"rpm", "tpm"} <= columns
     team = store.get_team("legacy")
@@ -72,4 +72,4 @@ def test_a_milestone_3_database_is_upgraded_with_its_keys(url: str) -> None:
 def test_migrating_twice_changes_nothing(url: str) -> None:
     KeyStore(url).engine.dispose()
     KeyStore(url).engine.dispose()
-    assert version(url) == "0002"
+    assert version(url) == "0003"

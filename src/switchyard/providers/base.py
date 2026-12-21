@@ -15,6 +15,9 @@ class Completion:
     text: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str = "stop"
+    # Parts of prompt_tokens that were read from or written to a prompt cache.
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,8 @@ class StreamUsage:
     model: str
     prompt_tokens: int
     completion_tokens: int
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 StreamEvent = Delta | StreamUsage

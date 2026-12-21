@@ -8,12 +8,14 @@
 which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
 when that provider breaks, and record tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 to 4 are done:** any OpenAI SDK client, and the
+It is being built in milestones. **Milestones 1 to 5 are done:** any OpenAI SDK client, and the
 Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
 Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
 key that belongs to a team, never a provider key. The team and key decide which models it may
-use and how many requests and tokens a minute it may send, enforced in Redis across any number
-of gateway replicas. Everything, tests included, runs without a provider API key.
+use and how many requests and tokens a minute it may send. Each team can have daily and monthly
+dollar budgets, and every call is recorded with its cost for chargeback. Limits and budgets are
+enforced in Redis across any number of gateway replicas. Everything, tests included, runs
+without a provider API key.
 
 ## Status
 
@@ -23,8 +25,8 @@ of gateway replicas. Everything, tests included, runs without a provider API key
 | 2 | Real providers (OpenAI, Anthropic, Ollama) and streaming; `/v1/messages` pass-through | **done** |
 | 3 | Teams and gateway keys, model limits per team and key, `switchyard teams` and `keys` commands | **done** |
 | 4 | Rate limits: Redis token buckets per key and team, Alembic migrations, Compose stack | **done** |
-| 5 | Budgets: daily and monthly USD caps per team, reserve then settle | next |
-| 6 | Routing and failover: aliases, retries, circuit breakers | planned |
+| 5 | Budgets: daily and monthly USD caps per team, reserve then settle; spend record and report | **done** |
+| 6 | Routing and failover: aliases, retries, circuit breakers | next |
 | 7 | Observability: OpenTelemetry, Prometheus, Grafana, alerts | planned |
 | 8 | Integration demo with citewise and agentwatch behind the gateway | planned |
 | 9 | Load, chaos and overhead benchmarks | planned |
@@ -108,8 +110,8 @@ switchyard teams set-models search --all
 - **Revocation is immediate.** Each request checks the database, so a revoked or expired key
   fails on its next call. Unknown, revoked and expired keys get the same `401`, so nobody can
   probe which keys exist. `last_used_at` is written at most once a minute per key.
-- **Teams carry the limits.** Rate limits (below) and budgets (milestone 5) attach to the same
-  team and key records.
+- **Teams carry the limits.** Rate limits and budgets (both below) attach to the same team and
+  key records.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -156,6 +158,57 @@ switchyard teams set-limits search --rpm 0               # 0 removes a limit
 | `SWITCHYARD_RATE_LIMIT_FAIL_OPEN` | `true` | Let requests through when Redis is unreachable |
 | `SWITCHYARD_REDIS_MAX_CONNECTIONS` | `100` | Pool size per gateway process; a burst waits for a free connection |
 | `SWITCHYARD_REDIS_TIMEOUT_S` | `1.0` | Wait for a connection, and socket timeouts |
+
+## Budgets and spend
+
+Each team can have a daily and a monthly cap in US dollars (UTC days and calendar months), and
+every call is recorded with what it cost, budget or not.
+
+```bash
+switchyard teams set-budget search --daily 50 --monthly 1000 --alert-percent 80
+switchyard spend --days 30                 # per day, team and model: calls, tokens, dollars
+switchyard spend --team search --days 1
+switchyard prices                          # the price table in use
+```
+
+- **Prices are configuration.** A TOML file gives each model's price per million tokens for
+  input, output, cache reads and cache writes. The bundled file prices only the offline models;
+  for real providers, copy it, add the models you serve at their current list prices, and set
+  `SWITCHYARD_PRICES_FILE`. Money is `Decimal` throughout, never a float.
+- **Priced by the model that answered.** A provider may answer with a dated version of the
+  model asked for, so the gateway prices the model in the response first and the requested one
+  if only that is listed. Cache reads and writes are priced apart, from OpenAI's
+  `cached_tokens` and Anthropic's `cache_read_input_tokens` and `cache_creation_input_tokens`.
+- **Reserve, then settle.** Before calling the provider, a call reserves its worst case (its
+  estimated prompt plus its `max_tokens` of output, or 1,024 if it sets none) against each budget,
+  in one Lua script in Redis. If any budget can't take it, the call gets `402 budget_exceeded`
+  with when the budget resets. When the answer is done, the reservation is settled to the real
+  cost. Concurrent calls on any number of replicas can't all spend the same last dollar.
+- **Overspend is bounded.** A reservation never takes a budget past its cap. The real cost can
+  beat the reservation only if the prompt is longer than its estimate (about four characters a
+  token) or a provider writes past `max_tokens`. So spend can pass a cap by at most that
+  difference on the calls in flight when it is reached; with honest estimates it stays under,
+  which the burst test checks with 200 parallel calls.
+- **The database is the record, Redis is the counter.** Every completed call is a row in
+  `usage_events` (team, key, model that answered, tokens by kind, cost), which `switchyard spend`
+  reports from. If Redis loses a counter, from a restart or eviction, the gateway rebuilds it from
+  that table before using it, so a restart doesn't reset anyone's budget.
+- **Without Redis, the database still enforces.** If Redis is down, a team already at its cap is
+  refused from the database alone, and other calls go through; calls in flight during the
+  outage are counted once they are recorded.
+- **A model with no price can't be used under a budget.** The gateway can't count what it can't
+  price, so such a call gets `400 model_not_priced`. Teams without a budget can use it, and the
+  call is recorded with its tokens and no cost.
+- **An alert, once.** With `--alert-percent`, the gateway logs a warning the first time a team
+  crosses that share of a budget in a period, once across all replicas. Milestone 7 turns this
+  into a Prometheus alert.
+
+Successful calls under a budget carry `x-switchyard-budget-remaining-daily` and `-monthly`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SWITCHYARD_PRICES_FILE` | bundled | TOML price table |
+| `SWITCHYARD_BUDGET_DEFAULT_OUTPUT_TOKENS` | `1024` | Output reserved for a call that sets no `max_tokens` |
 
 ## Providers
 
@@ -230,6 +283,8 @@ stream, as OpenAI sends it, and the SDK raises it; the gateway never retries a h
 | Key may not use the model | `403` | `model_not_allowed` |
 | Team or key over its per-minute limit | `429` + `retry-after` | `rate_limit_exceeded` |
 | One request bigger than a whole minute's token allowance | `413` | `request_exceeds_limit` |
+| Team at its daily or monthly budget | `402` | `budget_exceeded` |
+| Model has no price, and the team has a budget | `400` | `model_not_priced` |
 | Redis down, and the gateway set to refuse | `503` | `rate_limiter_unavailable` |
 | Unknown model | `404` | `model_not_found` |
 | Invalid request | `400` | none |
@@ -263,7 +318,7 @@ schedule, so failure tests never flake.
 ```bash
 ruff check . && ruff format --check .
 mypy                     # strict
-pytest                   # 119 tests; 175 with both variables below set
+pytest                   # 142 tests; 236 with both variables below set
 ```
 
 Two variables add real services to the run: `SWITCHYARD_TEST_DATABASE_URL` (PostgreSQL) and
@@ -287,28 +342,38 @@ found a bug: redis-py's default async pool raises "Too many connections" when a 
 it, and with the limiter failing open, that let the whole burst through. The gateway now uses a
 blocking pool, so a burst waits for a connection instead.
 
+The budget tests pin down the arithmetic they rely on, then cover the cap with reservation and
+settle, the remaining-budget headers, failed calls costing nothing, streams and the Anthropic
+pass-through priced with cache reads and writes apart, a budget surviving `FLUSHDB`, the
+database enforcing the cap with Redis down, the alert firing once, and a burst of 200 parallel
+calls whose real spend never passes the cap.
+
 CI runs all of that on Python 3.12 and 3.13 with PostgreSQL 17 and Redis 7 services. Then it
 builds the image, fails if its files grow past 200 MB, starts the Compose stack, creates a team and
 a key inside it with the `switchyard` command, runs `scripts/smoke.py` with the stock OpenAI SDK,
-and checks that a team limited to 3 requests a minute gets `200 200 200 429`.
+checks that a team limited to 3 requests a minute gets `200 200 200 429`, and that a team with a
+$0.01 daily budget gets `200` for a call that can fit and `402` for one that can't, then prints
+`switchyard spend` into the job summary.
 
 ## What was and wasn't run
 
 Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
 
-- Lint, strict type-check and the 175 tests on PostgreSQL and real Redis, run three times
-  to check the timing-sensitive ones for flakiness.
+- Lint, strict type-check and the 236 tests on PostgreSQL and real Redis, three times over to
+  check the timing-sensitive ones for flakiness.
 - The Docker build. The image holds 194 MB of files (292 MB per `docker image ls`), close to the
   200 MB budget CI enforces; the database, migration and Redis libraries account for most of
   the growth since milestone 1's 152 MB. It runs as a non-root user and reports healthy a few
   seconds after start.
-- The Compose stack: the smoke test with a key made by `switchyard keys create`, a team at 3
-  requests a minute getting `200 200 200 429` with `retry-after: 20`, and, with Redis stopped,
-  requests let through with a logged warning, as the fail-open default says.
+- The Compose stack: the smoke test with a key made by `switchyard keys create`; a team at 3
+  requests a minute getting `200 200 200 429` with `retry-after: 20`; a $0.01 daily budget
+  giving `200 402` and a `switchyard spend` row of $0.000320; and, with Redis stopped, requests
+  let through with a logged warning, as the rate limiter's fail-open default says.
 - GitHub Actions on every push.
 
 Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The
-adapters are tested against mocked responses in each API's documented shape. A short live run
+adapters are tested against mocked responses in each API's documented shape, and costs are
+computed from the test price table, not real prices. A short live run
 with real keys is planned for the benchmarks in milestone 9.
 
 ## License

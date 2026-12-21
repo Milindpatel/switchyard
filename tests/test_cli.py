@@ -72,3 +72,20 @@ def test_limits(db: str) -> None:
         5,
         500,
     )
+
+
+def test_budgets_spend_and_prices(db: str) -> None:
+    run("teams", "create", "search")
+    out = run("teams", "set-budget", "search", "--daily", "50", "--monthly", "1000.5")
+    assert "daily=$50.00 monthly=$1000.50" in out
+    run("teams", "set-budget", "search", "--alert-percent", "80")
+    listing = run("teams", "list")
+    assert "daily=$50.00\tmonthly=$1000.50" in listing
+    run("teams", "set-budget", "search", "--daily", "0")
+    assert "daily=none" in run("teams", "list")
+    for bad in ("lots", "-1", "0.001"):
+        result = CliRunner().invoke(app, ["teams", "set-budget", "search", "--daily", bad])
+        assert result.exit_code == 1
+
+    assert "no usage" in run("spend")
+    assert "fake-small\t1.00\t2.00" in run("prices")
