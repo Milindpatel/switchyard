@@ -4,7 +4,7 @@ configured providers."""
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -23,16 +23,19 @@ from switchyard.meter import Meter, Ticket
 from switchyard.pricing import PriceTable
 from switchyard.providers import (
     AnthropicProvider,
+    Completion,
     Delta,
     FakeProvider,
     OpenAICompatibleProvider,
     Provider,
     ProviderError,
+    StreamEvent,
     StreamUsage,
 )
 from switchyard.providers.anthropic import StreamUsageTap, passthrough_headers, token_usage
 from switchyard.providers.http import error_for_status
 from switchyard.registry import Registry
+from switchyard.routing import Outcome, RetryPolicy, Route, Router, Target, load_aliases
 from switchyard.schemas import (
     AssistantMessage,
     ChatCompletion,
@@ -46,6 +49,36 @@ from switchyard.tokens import TokenUsage, estimate_body, estimate_prompt
 
 REQUEST_ID_HEADER = "x-request-id"
 PROVIDER_HEADER = "x-switchyard-provider"
+MODEL_HEADER = "x-switchyard-model"
+ATTEMPTS_HEADER = "x-switchyard-attempts"
+
+
+class Refused(ProviderError):
+    """A pass-through call the provider refused with a status worth retrying elsewhere. It keeps
+    the provider's own response, which goes back to the caller if no other target answers."""
+
+    def __init__(self, error: ProviderError, response: httpx.Response) -> None:
+        super().__init__(str(error), provider=error.provider, status=error.status, code=error.code)
+        self.response = response
+
+
+def served(outcome: Outcome[Any]) -> dict[str, str]:
+    return {
+        PROVIDER_HEADER: outcome.target.provider.name,
+        MODEL_HEADER: outcome.target.model,
+        ATTEMPTS_HEADER: str(outcome.attempts),
+    }
+
+
+def build_router(settings: Settings, registry: Registry) -> Router:
+    policy = RetryPolicy(
+        attempts_per_target=settings.retry_attempts_per_target,
+        max_attempts=settings.retry_max_attempts,
+        backoff_ms=settings.retry_backoff_ms,
+        breaker_threshold=settings.breaker_failure_threshold,
+        breaker_open_s=settings.breaker_open_s,
+    )
+    return Router(registry, load_aliases(settings.routes_file), policy)
 
 
 def default_providers(settings: Settings) -> list[Provider]:
@@ -60,6 +93,7 @@ def default_providers(settings: Settings) -> list[Provider]:
                 latency_ms=settings.fake_latency_ms,
                 fail_every=settings.fake_fail_every,
                 fail_after_chunks=settings.fake_fail_after_chunks,
+                faults=settings.fake_faults,
             )
         )
     if settings.openai_models:
@@ -110,9 +144,14 @@ def create_app(
     keys: KeyStore | None = None,
     limiter: RateLimiter | None = None,
     budgets: BudgetGuard | None = None,
+    router: Router | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    registry = Registry(providers if providers is not None else default_providers(settings))
+    if router is None:
+        registry = Registry(providers if providers is not None else default_providers(settings))
+        router = build_router(settings, registry)
+    registry = router.registry
+    routes = router
     store = (keys or KeyStore(settings.database_url)) if settings.require_keys else None
     if limiter is None:
         redis = (
@@ -150,6 +189,7 @@ def create_app(
 
     app = FastAPI(title="switchyard", version=__version__, lifespan=lifespan)
     app.state.registry = registry
+    app.state.router = routes
     app.state.keys = store
     errors.install(app)
 
@@ -158,17 +198,6 @@ def create_app(
         if store is None:
             return None
         return await authenticate(store, request)
-
-    def find(model: str) -> Provider:
-        provider = registry.get(model)
-        if provider is None:
-            raise GatewayError(
-                404,
-                f"The model {model!r} does not exist or is not served by this gateway.",
-                code="model_not_found",
-                param="model",
-            )
-        return provider
 
     @app.middleware("http")
     async def request_id(
@@ -187,15 +216,18 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "providers": [p.name for p in registry.providers],
+            "aliases": sorted(routes.routes),
+            "circuits": routes.circuits(),
             "keys": "required" if store is not None else "off",
         }
 
     @app.get("/v1/models")
     async def list_models(caller: Caller | None = Depends(current_caller)) -> ModelList:
+        names = registry.models() + [(alias, "switchyard") for alias in sorted(routes.routes)]
         return ModelList(
             data=[
                 ModelCard(id=m, created=started, owned_by=p)
-                for m, p in registry.models()
+                for m, p in names
                 if caller is None or caller.may_use(m)
             ]
         )
@@ -207,18 +239,23 @@ def create_app(
         caller: Caller | None = Depends(current_caller),
     ) -> ChatCompletion | StreamingResponse:
         check_model(caller, body.model)
-        provider = find(body.model)
+        route = routes.resolve(body.model)
         ticket = await meter.start(
-            caller, provider.name, body.model, estimate_prompt(body), body.token_limit()
+            caller, body.model, route.models, estimate_prompt(body), body.token_limit()
         )
         if body.stream:
-            return await stream_chat(provider, body, ticket)
+            return await stream_chat(route, body, ticket)
+
+        async def attempt(target: Target) -> Completion:
+            return await target.provider.complete(body.model_copy(update={"model": target.model}))
 
         try:
-            result = await provider.complete(body)
+            outcome = await routes.run(route, attempt, timeout_s=settings.request_timeout_s)
         except BaseException:
             await ticket.refund()
             raise
+        result = outcome.value
+        ticket.served_by(outcome.target.provider.name, outcome.target.model)
         await ticket.finish(
             TokenUsage(
                 prompt=result.prompt_tokens,
@@ -228,7 +265,7 @@ def create_app(
             ),
             result.model,
         )
-        response.headers[PROVIDER_HEADER] = provider.name
+        response.headers.update(served(outcome))
         response.headers.update(ticket.headers)
         return ChatCompletion(
             id=f"chatcmpl-{uuid.uuid4().hex}",
@@ -248,20 +285,32 @@ def create_app(
             ),
         )
 
+    Opened = tuple[AsyncGenerator[StreamEvent, None], StreamEvent | None]
+
     async def stream_chat(
-        provider: Provider, body: ChatCompletionRequest, ticket: Ticket
+        route: Route, body: ChatCompletionRequest, ticket: Ticket
     ) -> StreamingResponse:
-        events = provider.stream(body)
-        # Wait for the provider's first event before answering. A provider that fails before
-        # sending anything gets a normal HTTP error, which is the point where failover is safe.
+        async def attempt(target: Target) -> Opened:
+            # An attempt lasts until the provider's first event. A provider that fails before
+            # sending anything can be retried elsewhere: the caller hasn't seen a byte yet.
+            events = target.provider.stream(body.model_copy(update={"model": target.model}))
+            try:
+                first = await anext(events)
+            except StopAsyncIteration:
+                return events, None
+            except BaseException:
+                await events.aclose()
+                raise
+            return events, first
+
         try:
-            first = await anext(events)
-        except StopAsyncIteration:
-            first = None
+            outcome = await routes.run(route, attempt, timeout_s=settings.first_byte_timeout_s)
         except BaseException:
-            await events.aclose()
             await ticket.refund()
             raise
+        events, first = outcome.value
+        target = outcome.target
+        ticket.served_by(target.provider.name, target.model)
 
         cid, created = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
         include_usage = bool((body.stream_options or {}).get("include_usage"))
@@ -271,7 +320,7 @@ def create_app(
                 "id": cid,
                 "object": "chat.completion.chunk",
                 "created": created,
-                "model": body.model,
+                "model": target.model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             }
 
@@ -287,8 +336,10 @@ def create_app(
                         usage = event
                     event = await anext(events, None)
             except ProviderError as exc:
-                # Bytes already went out, so the status can't change. Send the error in the
-                # stream, as OpenAI does, and stop; the SDK raises it to the caller.
+                # Bytes already went out, so the status can't change and a retry would send a
+                # second answer after half of the first. Report it in the stream, as OpenAI
+                # does, count it against the provider, and stop.
+                routes.failed(target)
                 message = f"Provider {exc.provider} failed mid-stream: {exc}"
                 yield sse(error_body(message, "api_error", exc.code))
                 return
@@ -324,14 +375,15 @@ def create_app(
         return StreamingResponse(
             relay(),
             media_type="text/event-stream",
-            headers={PROVIDER_HEADER: provider.name, **ticket.headers},
+            headers={**served(outcome), **ticket.headers},
         )
 
     @app.post("/v1/messages", response_model=None)
     async def messages(
         request: Request, caller: Caller | None = Depends(current_caller)
     ) -> Response:
-        """Anthropic Messages API, forwarded byte for byte with the gateway's own key."""
+        """Anthropic Messages API, forwarded byte for byte with the gateway's own key. An alias
+        fails over between its Anthropic targets; only the model field is rewritten for them."""
         raw = await request.body()
         try:
             body = json.loads(raw)
@@ -339,34 +391,71 @@ def create_app(
             raise GatewayError(400, "The request body must be JSON.") from None
         if not isinstance(body, dict) or not isinstance(body.get("model"), str):
             raise GatewayError(400, "model: Field required", param="model")
-        check_model(caller, body["model"])
-        provider = find(body["model"])
-        if not isinstance(provider, AnthropicProvider):
+        asked: str = body["model"]
+        check_model(caller, asked)
+        full = routes.resolve(asked)
+        route = Route(
+            asked,
+            tuple(t for t in full.targets if isinstance(t.provider, AnthropicProvider)),
+            alias=full.alias,
+        )
+        if not route.targets:
             raise GatewayError(
                 400,
-                f"The model {body['model']!r} is served by {provider.name}, which does not speak "
-                "the Anthropic Messages API. Use /v1/chat/completions for it.",
+                f"The model {asked!r} is served by {full.targets[0].provider.name}, which does "
+                "not speak the Anthropic Messages API. Use /v1/chat/completions for it.",
                 param="model",
             )
         headers = passthrough_headers(request.headers)
         max_tokens = body.get("max_tokens")
         ticket = await meter.start(
             caller,
-            provider.name,
-            body["model"],
+            asked,
+            route.models,
             estimate_body(raw),
             max_tokens if isinstance(max_tokens, int) else None,
         )
 
+        def payload(target: Target) -> bytes:
+            if target.model == asked:
+                return raw
+            return json.dumps({**body, "model": target.model}).encode()
+
+        def anthropic(target: Target) -> AnthropicProvider:
+            assert isinstance(target.provider, AnthropicProvider)
+            return target.provider
+
+        def check(target: Target, upstream: httpx.Response) -> None:
+            """Turn a refusal worth retrying into an error the router acts on. Anything else
+            (an answer, or a bad request every provider would refuse) goes back as it is."""
+            if upstream.status_code == 200:
+                return
+            error = error_for_status(target.provider.name, upstream)
+            if upstream.status_code in (401, 403):
+                raise error  # the gateway's own key, never the caller's problem
+            if error.retryable:
+                raise Refused(error, upstream)
+
         if not body.get("stream"):
+
+            async def forward(target: Target) -> httpx.Response:
+                upstream = await anthropic(target).forward(payload(target), headers)
+                check(target, upstream)
+                return upstream
+
             try:
-                upstream = await provider.forward(raw, headers)
+                outcome = await routes.run(route, forward, timeout_s=settings.request_timeout_s)
+            except Refused as exc:
+                await ticket.refund()
+                return upstream_error(exc.provider, exc.response)
             except BaseException:
                 await ticket.refund()
                 raise
+            upstream = outcome.value
             if upstream.status_code != 200:
                 await ticket.refund()
-                return upstream_error(provider, upstream)
+                return upstream_error(outcome.target.provider.name, upstream)
+            ticket.served_by(outcome.target.provider.name, outcome.target.model)
             try:
                 answer = upstream.json()
                 usage = token_usage(answer.get("usage") or {})
@@ -377,19 +466,33 @@ def create_app(
             return Response(
                 upstream.content,
                 media_type="application/json",
-                headers={PROVIDER_HEADER: provider.name, **ticket.headers},
+                headers={**served(outcome), **ticket.headers},
             )
 
+        async def open_stream(target: Target) -> httpx.Response:
+            upstream = await anthropic(target).open_stream(payload(target), headers)
+            if upstream.status_code != 200:
+                try:
+                    await upstream.aread()
+                finally:
+                    await upstream.aclose()
+            check(target, upstream)
+            return upstream
+
         try:
-            upstream = await provider.open_stream(raw, headers)
+            outcome = await routes.run(route, open_stream, timeout_s=settings.first_byte_timeout_s)
+        except Refused as exc:
+            await ticket.refund()
+            return upstream_error(exc.provider, exc.response)
         except BaseException:
             await ticket.refund()
             raise
+        upstream = outcome.value
         if upstream.status_code != 200:
-            await upstream.aread()
-            await upstream.aclose()
             await ticket.refund()
-            return upstream_error(provider, upstream)
+            return upstream_error(outcome.target.provider.name, upstream)
+        target = outcome.target
+        ticket.served_by(target.provider.name, target.model)
         tap = StreamUsageTap()
 
         async def relay() -> AsyncIterator[bytes]:
@@ -400,6 +503,7 @@ def create_app(
                     tap.feed(part)
                     yield part
             except httpx.TransportError as exc:
+                routes.failed(target)
                 error = {
                     "type": "error",
                     "error": {"type": "api_error", "message": f"provider stream broke: {exc}"},
@@ -415,15 +519,15 @@ def create_app(
         return StreamingResponse(
             relay(),
             media_type="text/event-stream",
-            headers={PROVIDER_HEADER: provider.name, **ticket.headers},
+            headers={**served(outcome), **ticket.headers},
         )
 
-    def upstream_error(provider: AnthropicProvider, upstream: httpx.Response) -> Response:
+    def upstream_error(provider: str, upstream: httpx.Response) -> Response:
         """Pass Anthropic's own error through, except a rejected gateway key, which is the
         gateway's problem and must not look like the caller's."""
         if upstream.status_code in (401, 403):
-            raise error_for_status(provider.name, upstream)
-        headers = {PROVIDER_HEADER: provider.name}
+            raise error_for_status(provider, upstream)
+        headers = {PROVIDER_HEADER: provider}
         if "retry-after" in upstream.headers:
             headers["retry-after"] = upstream.headers["retry-after"]
         return Response(

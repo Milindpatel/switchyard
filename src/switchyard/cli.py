@@ -283,3 +283,22 @@ def prices() -> None:
             f"\t{price.cache_read if price.cache_read is not None else price.input}"
             f"\t{price.cache_write if price.cache_write is not None else price.input}"
         )
+
+
+@app.command()
+def routes() -> None:
+    """Every alias and the targets it tries, in order, checked against the configured
+    providers. Exits non-zero on a bad routes file, so CI can check one before it ships."""
+    from switchyard.app import build_router, default_providers
+    from switchyard.registry import Registry
+
+    settings = Settings()
+    try:
+        router = build_router(settings, Registry(default_providers(settings)))
+    except (OSError, ValueError) as exc:
+        fail(f"routes: {exc}")
+    if not router.routes:
+        typer.echo("no aliases (set SWITCHYARD_ROUTES_FILE to add some)")
+        return
+    for name, route in sorted(router.routes.items()):
+        typer.echo(f"{name}\t{' -> '.join(t.label for t in route.targets)}")

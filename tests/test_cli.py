@@ -89,3 +89,24 @@ def test_budgets_spend_and_prices(db: str) -> None:
 
     assert "no usage" in run("spend")
     assert "fake-small\t1.00\t2.00" in run("prices")
+
+
+def test_routes_lists_each_alias_and_its_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "SWITCHYARD_ROUTES_FILE", str(Path(__file__).parent.parent / "examples/routes.toml")
+    )
+    result = CliRunner().invoke(app, ["routes"])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "fast\tfake/fake-small",
+        "smart\tfake/fake-large -> fake/fake-small",
+    ]
+
+
+def test_routes_fails_on_a_bad_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "routes.toml"
+    path.write_text('[aliases]\nfast = ["openai/gpt-4.1-mini"]\n')
+    monkeypatch.setenv("SWITCHYARD_ROUTES_FILE", str(path))
+    result = CliRunner().invoke(app, ["routes"])
+    assert result.exit_code != 0
+    assert "provider 'openai' is not configured" in result.output

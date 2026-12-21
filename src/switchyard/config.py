@@ -13,6 +13,18 @@ class Settings(BaseSettings):
 
     request_timeout_s: float = Field(default=120.0, gt=0)
 
+    # Aliases such as "fast" or "smart", each an ordered list of provider/model targets (TOML).
+    routes_file: str | None = None
+    # Tries on one target before moving to the next (2 = one retry), and in all for a request.
+    retry_attempts_per_target: int = Field(default=2, ge=1)
+    retry_max_attempts: int = Field(default=4, ge=1)
+    retry_backoff_ms: int = Field(default=100, ge=0)
+    # A stream that hasn't sent its first event by then is abandoned and tried elsewhere.
+    first_byte_timeout_s: float = Field(default=30.0, gt=0)
+    # Failures in a row that open a provider's circuit, and how long it stays open.
+    breaker_failure_threshold: int = Field(default=5, ge=1)
+    breaker_open_s: float = Field(default=30.0, gt=0)
+
     # Every /v1 call needs a gateway key. Turn off only for local experiments.
     require_keys: bool = True
     database_url: str = "sqlite:///./switchyard.db"
@@ -39,6 +51,8 @@ class Settings(BaseSettings):
     fake_fail_every: int = Field(default=0, ge=0)
     # 0 never fails. N > 0 breaks every streamed answer after N chunks.
     fake_fail_after_chunks: int = Field(default=0, ge=0)
+    # A script of faults for the next calls, e.g. '["timeout","500","ok","midstream"]'.
+    fake_faults: list[str] = Field(default_factory=list)
 
     openai_api_key: SecretStr | None = None
     openai_base_url: str = "https://api.openai.com/v1"

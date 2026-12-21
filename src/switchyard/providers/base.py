@@ -43,7 +43,7 @@ StreamEvent = Delta | StreamUsage
 
 
 class ProviderError(Exception):
-    """A provider call failed. `retryable` tells the router (milestone 6) whether to fail over."""
+    """A provider call failed. `retryable` tells the router whether to try again or fail over."""
 
     def __init__(
         self,

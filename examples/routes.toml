@@ -1,0 +1,10 @@
+# Aliases callers can ask for instead of a model. Each tries its targets in order, as
+# provider/model; a provider is turned on by listing its models (SWITCHYARD_OPENAI_MODELS, ...).
+# Check a change with `switchyard routes` before it ships: a bad target stops start-up.
+[aliases]
+fast = ["fake/fake-small"]
+smart = ["fake/fake-large", "fake/fake-small"]
+
+# With real providers configured, for example:
+# fast = ["openai/gpt-4.1-mini", "ollama/llama3.2"]
+# smart = ["anthropic/claude-sonnet-4-5", "openai/gpt-4.1"]

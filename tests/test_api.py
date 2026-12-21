@@ -101,7 +101,9 @@ def test_validation_errors_are_400_in_openai_shape(client: TestClient) -> None:
 
 
 def test_injected_fault_is_a_503_in_openai_shape() -> None:
-    client = TestClient(create_app(Settings(require_keys=False, fake_fail_every=2)))
+    # No retries, so the fault reaches the caller (the router's own tests cover retrying).
+    settings = Settings(require_keys=False, fake_fail_every=2, retry_attempts_per_target=1)
+    client = TestClient(create_app(settings))
     assert client.post("/v1/chat/completions", json=ask()).status_code == 200
     r = client.post("/v1/chat/completions", json=ask())
     assert r.status_code == 503

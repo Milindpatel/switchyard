@@ -21,10 +21,15 @@ from switchyard.tokens import TokenUsage
 class Ticket:
     meter: "Meter"
     caller: Caller | None
-    provider: str
-    model: str
+    asked: str  # the model or alias in the request
     permit: Permit
     reservation: Reservation
+    # Who served the call, once the router has picked: set by `served_by`.
+    provider: str = ""
+    model: str = ""
+
+    def served_by(self, provider: str, model: str) -> None:
+        self.provider, self.model = provider, model
 
     @property
     def headers(self) -> dict[str, str]:
@@ -32,8 +37,8 @@ class Ticket:
 
     async def finish(self, usage: TokenUsage, answered: str | None) -> Decimal | None:
         """The call completed: settle limits and budget to the real usage, and record it."""
-        answered = answered or self.model
-        cost = self.meter.prices.cost(usage, answered=answered, asked=self.model)
+        answered = answered or self.model or self.asked
+        cost = self.meter.prices.cost(usage, answered=answered, asked=self.model or self.asked)
         await self.permit.settle(usage.total)
         await self.reservation.settle(cost if cost is not None else Decimal(0))
         store = self.meter.store
@@ -80,15 +85,16 @@ class Meter:
     async def start(
         self,
         caller: Caller | None,
-        provider: str,
-        model: str,
+        asked: str,
+        models: list[str],
         prompt_estimate: int,
         output_cap: int | None,
     ) -> Ticket:
+        """`models` are the ones that could answer: every target on the route."""
         permit = await self.limiter.acquire(caller, prompt_estimate)
         try:
-            reservation = await self.budgets.reserve(caller, model, prompt_estimate, output_cap)
+            reservation = await self.budgets.reserve(caller, models, prompt_estimate, output_cap)
         except BaseException:
             await permit.settle(0)
             raise
-        return Ticket(self, caller, provider, model, permit, reservation)
+        return Ticket(self, caller, asked, permit, reservation)

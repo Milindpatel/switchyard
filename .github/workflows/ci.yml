@@ -108,6 +108,17 @@ jobs:
           echo "max_tokens 300 then 1000 on a \$0.01 daily budget:$codes" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$codes" = " 200 402"
           docker compose exec -T gateway switchyard spend --team capped | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Aliases route through the real stack
+        run: |
+          docker compose exec -T gateway switchyard routes | tee -a "$GITHUB_STEP_SUMMARY"
+          docker compose exec -T gateway switchyard teams create routed --models smart
+          key=$(docker compose exec -T gateway switchyard keys create routed --quiet)
+          served=$(curl -s -o /dev/null -D - http://localhost:8000/v1/chat/completions \
+            -H "Authorization: Bearer $key" -H 'content-type: application/json' \
+            -d '{"model":"smart","messages":[{"role":"user","content":"hi"}]}' \
+            | tr -d '\r' | grep -i '^x-switchyard-model:' | cut -d' ' -f2)
+          echo "smart was answered by: $served" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$served" = "fake-large"
       - name: Container logs
         if: failure()
         run: docker compose logs

@@ -1,4 +1,4 @@
-"""Which provider serves which model. Milestone 6 replaces this with aliases and failover."""
+"""Which provider serves which model name. Aliases over several of them live in routing.py."""
 
 from switchyard.providers.base import Provider
 

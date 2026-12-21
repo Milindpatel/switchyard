@@ -1,4 +1,5 @@
-# The gateway with PostgreSQL for teams and keys and Redis for rate limits.
+# The gateway with PostgreSQL for teams and keys, Redis for rate limits and budgets, and the
+# example aliases (fast, smart) from examples/routes.toml.
 #   docker compose up -d --wait
 #   docker compose exec gateway switchyard teams create search --rpm 60
 #   docker compose exec gateway switchyard keys create search
@@ -10,6 +11,8 @@ services:
     environment:
       SWITCHYARD_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@postgres:5432/switchyard
       SWITCHYARD_REDIS_URL: redis://redis:6379/0
+      SWITCHYARD_ROUTES_FILE: /etc/switchyard/routes.toml
+    volumes: ["./examples/routes.toml:/etc/switchyard/routes.toml:ro"]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }

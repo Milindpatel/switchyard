@@ -161,18 +161,18 @@ class StreamUsageTap:
 
 
 class AnthropicProvider:
-    name = "anthropic"
-
     def __init__(
         self,
         *,
         api_key: str,
+        name: str = "anthropic",
         models: list[str],
         base_url: str = "https://api.anthropic.com",
         default_max_tokens: int = 4096,
         timeout_s: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        self.name = name
         self._models = list(models)
         self.default_max_tokens = default_max_tokens
         self._client = httpx.AsyncClient(

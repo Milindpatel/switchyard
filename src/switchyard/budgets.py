@@ -12,6 +12,7 @@ record: after a Redis restart, a missing counter is seeded from it before it is 
 """
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
@@ -121,26 +122,35 @@ class BudgetGuard:
         self._reserve = redis.register_script(RESERVE) if redis is not None else None
 
     async def reserve(
-        self, caller: Caller | None, model: str, prompt_estimate: int, output_cap: int | None
+        self,
+        caller: Caller | None,
+        models: str | Sequence[str],
+        prompt_estimate: int,
+        output_cap: int | None,
     ) -> Reservation:
+        """Reserve the most the call could cost. With failover any model on the route might
+        answer, so the reservation is priced at the dearest of them."""
         if caller is None:
             return Reservation()
         budgets = budgets_for(caller, datetime.now(UTC))
         if not budgets:
             return Reservation()
-        price = self.prices.get(model)
-        if price is None:
-            raise GatewayError(
-                400,
-                f"The model {model!r} has no price in the gateway's price table, so team "
-                f"{caller.team}'s budget can't be enforced for it. Add it to the price file.",
-                code="model_not_priced",
-                param="model",
-            )
         worst = TokenUsage(
             prompt=prompt_estimate, completion=output_cap or self.default_output_tokens
         )
-        amount = micro(price.cost(worst))
+        costs = []
+        for model in [models] if isinstance(models, str) else models:
+            price = self.prices.get(model)
+            if price is None:
+                raise GatewayError(
+                    400,
+                    f"The model {model!r} has no price in the gateway's price table, so team "
+                    f"{caller.team}'s budget can't be enforced for it. Add it to the price file.",
+                    code="model_not_priced",
+                    param="model",
+                )
+            costs.append(price.cost(worst))
+        amount = micro(max(costs))
 
         try:
             if self._reserve is None:
