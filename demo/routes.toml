@@ -1,0 +1,5 @@
+# The demo's aliases. citewise asks for "fast", agentwatch for "smart".
+[aliases]
+# If the OpenAI stand-in goes down, citewise is answered by the built-in offline provider.
+fast = ["openai/mock-chat", "fake/fake-small"]
+smart = ["anthropic/claude-opus-5-5"]

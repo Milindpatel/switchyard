@@ -1,0 +1,166 @@
+# The integration demo: citewise and agentwatch running through the gateway, each as its own
+# team, with Prometheus, Grafana and Jaeger, and stand-ins for the OpenAI and Anthropic APIs.
+#
+#   docker compose -f demo/docker-compose.yml up -d --build --wait
+#   python demo/run.py
+#
+# citewise http://localhost:8001  agentwatch http://localhost:8002  gateway http://localhost:8000
+# Grafana http://localhost:3000  Prometheus http://localhost:9090  Jaeger http://localhost:16686
+#
+# citewise and agentwatch are built from their GitHub repositories unchanged; only their
+# settings point them at the gateway. Pin them with CITEWISE_REF and AGENTWATCH_REF.
+
+x-gateway: &gateway
+  build: ..
+  image: switchyard:local
+  environment: &gateway-env
+    SWITCHYARD_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@postgres:5432/switchyard
+    SWITCHYARD_REDIS_URL: redis://redis:6379/0
+    SWITCHYARD_ROUTES_FILE: /demo/routes.toml
+    SWITCHYARD_PRICES_FILE: /demo/prices.toml
+    SWITCHYARD_OTLP_ENDPOINT: http://jaeger:4318
+    SWITCHYARD_OPENAI_MODELS: '["mock-chat"]'
+    SWITCHYARD_OPENAI_BASE_URL: http://mock-openai:9000/v1
+    SWITCHYARD_OPENAI_API_KEY: mock-openai-key
+    SWITCHYARD_ANTHROPIC_MODELS: '["claude-opus-5-5"]'
+    SWITCHYARD_ANTHROPIC_BASE_URL: http://mock-anthropic:9000
+    SWITCHYARD_ANTHROPIC_API_KEY: mock-anthropic-key
+    # A stopped provider shows up as a refused connection within a second.
+    SWITCHYARD_REQUEST_TIMEOUT_S: "10"
+  volumes: ["./:/demo:ro"]
+
+services:
+  gateway:
+    <<: *gateway
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      jaeger: { condition: service_started }
+      mock-openai: { condition: service_healthy }
+      mock-anthropic: { condition: service_healthy }
+
+  bootstrap:
+    <<: *gateway
+    user: "0"
+    entrypoint: ["sh", "/demo/bootstrap.sh"]
+    volumes: ["./:/demo:ro", "keys:/keys"]
+    depends_on:
+      gateway: { condition: service_healthy }
+    restart: "no"
+
+  citewise:
+    build: https://github.com/Milindpatel/citewise.git#${CITEWISE_REF:-main}
+    image: citewise:demo
+    entrypoint: ["sh", "-c", "export CITEWISE_OPENAI_API_KEY=$$(cat /keys/citewise) && exec \"$$@\"", "--"]
+    command: ["citewise", "serve", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      CITEWISE_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@postgres:5432/citewise
+      CITEWISE_LLM_PROVIDER: openai
+      CITEWISE_OPENAI_BASE_URL: http://gateway:8000/v1
+      CITEWISE_OPENAI_MODEL: fast
+      CITEWISE_INLINE_INGEST: "true"
+    volumes: ["keys:/keys:ro"]
+    ports: ["8001:8000"]
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 30s
+      retries: 10
+
+  agentwatch:
+    build: https://github.com/Milindpatel/agentwatch.git#${AGENTWATCH_REF:-main}
+    image: agentwatch:demo
+    entrypoint: ["sh", "-c", "export ANTHROPIC_API_KEY=$$(cat /keys/agentwatch) && exec \"$$@\"", "--"]
+    command: ["python", "-m", "agentwatch", "serve"]
+    environment:
+      AGENT_BACKEND: claude
+      AGENT_MODEL: smart
+      ANTHROPIC_BASE_URL: http://gateway:8000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: agentwatch
+    volumes: ["keys:/keys:ro"]
+    ports: ["8002:8000"]
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 30s
+      retries: 10
+
+  mock-openai: &mock
+    build: ..
+    image: switchyard:local
+    entrypoint: ["python", "/demo/mock_providers.py", "--api", "openai"]
+    volumes: ["./:/demo:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 10s
+      retries: 10
+
+  mock-anthropic:
+    <<: *mock
+    entrypoint: ["python", "/demo/mock_providers.py", "--api", "anthropic"]
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: switchyard
+      POSTGRES_PASSWORD: switchyard
+      POSTGRES_DB: switchyard
+    volumes: ["./postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "switchyard"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 20s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 10s
+      retries: 10
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    ports: ["16686:16686"]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 5s
+      start_interval: 1s
+      start_period: 15s
+      retries: 10
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/switchyard.json
+    volumes:
+      - ../deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      prometheus: { condition: service_healthy }
+
+volumes:
+  keys:

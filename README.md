@@ -8,7 +8,7 @@
 which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
 when that provider breaks, and record tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 to 7 are done:** any OpenAI SDK client, and the
+It is being built in milestones. **Milestones 1 to 8 are done:** any OpenAI SDK client, and the
 Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
 Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
 key that belongs to a team, never a provider key. The team and key decide which models it may
@@ -18,8 +18,11 @@ enforced in Redis across any number of gateway replicas. Callers can ask for an 
 `smart`, which tries an ordered list of providers, retries what is safe to retry, and skips a
 provider whose circuit breaker is open. Every request is traced with OpenTelemetry, one span per
 provider attempt, and counted in Prometheus metrics that feed a generated Grafana dashboard and
-six alert rules, each with a promtool test and a runbook. Everything, tests included, runs
-without a provider API key.
+six alert rules, each with a promtool test and a runbook. Two existing apps,
+[citewise](https://github.com/Milindpatel/citewise) and
+[agentwatch](https://github.com/Milindpatel/agentwatch), run behind it in one Compose file with
+no code changes, each as its own team. Everything, tests and that demo included, runs without a
+provider API key.
 
 ## Status
 
@@ -32,8 +35,8 @@ without a provider API key.
 | 5 | Budgets: daily and monthly USD caps per team, reserve then settle; spend record and report | **done** |
 | 6 | Routing and failover: aliases with ordered fallbacks, retries, timeouts, circuit breakers | **done** |
 | 7 | Observability: OpenTelemetry traces, Prometheus metrics, generated Grafana dashboard, tested alerts, runbooks | **done** |
-| 8 | Integration demo with citewise and agentwatch behind the gateway | next |
-| 9 | Load, chaos and overhead benchmarks | planned |
+| 8 | Integration demo: citewise and agentwatch behind the gateway, one trace, spend per team, a provider outage they don't see | **done** |
+| 9 | Load, chaos and overhead benchmarks | next |
 
 ## Quick start
 
@@ -296,6 +299,76 @@ checks that every metric a panel queries is one the gateway exports.
 | `SWITCHYARD_OTLP_ENDPOINT` | unset | OTLP/HTTP endpoint for traces, e.g. `http://jaeger:4318`; unset turns tracing off |
 | `SWITCHYARD_METRICS_MAX_TEAMS` | `200` | Distinct team names kept as a metrics label |
 
+## Integration demo
+
+```bash
+docker compose -f demo/docker-compose.yml up -d --build --wait
+python demo/run.py
+```
+
+`demo/docker-compose.yml` starts the gateway with PostgreSQL, Redis, Prometheus, Grafana and
+Jaeger, and two apps built straight from their own repositories:
+
+| App | Team | Asks for | What changes in the app |
+|---|---|---|---|
+| [citewise](https://github.com/Milindpatel/citewise), a RAG question-answering API | `docs-search` | `fast` through `/v1/chat/completions` | `CITEWISE_OPENAI_BASE_URL`, `CITEWISE_OPENAI_API_KEY`, `CITEWISE_OPENAI_MODEL=fast` |
+| [agentwatch](https://github.com/Milindpatel/agentwatch), a traced research agent | `research-agent` | `smart` through `/v1/messages` | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `AGENT_MODEL=smart` |
+
+Neither app's code changes: both already read their model endpoint and key from settings. A
+one-shot `bootstrap` container creates the two teams with daily budgets and writes each app a
+fresh gateway key on a shared volume, which the app reads at start-up. Two small stand-ins in
+`demo/mock_providers.py` play OpenAI and Anthropic, so no key is needed: the OpenAI one answers
+from the first passage citewise sends, and the Anthropic one walks agentwatch's tool loop
+(search the notes, read the top hit, answer from it with a citation), with usage numbers sized
+from each request. The routes are `fast = openai/mock-chat, then the built-in fake-small` and
+`smart = anthropic/claude-opus-5-5`.
+
+`demo/run.py` then:
+
+1. Loads citewise's sample handbook.
+2. Asks citewise four questions and agentwatch three, each agentwatch question under a
+   `traceparent` of its own.
+3. Stops the OpenAI stand-in and asks citewise four more. All four are answered: the gateway
+   fails over to `fake-small`, and after five failures in a row it opens the circuit and stops
+   trying the stopped provider. citewise sees `200` every time.
+4. Prints what the gateway saw, per provider and outcome, and `switchyard spend` per team.
+5. Checks that agentwatch's own spend, from its metrics, and the gateway's spend for
+   `research-agent` agree, which they do because the demo prices file uses agentwatch's figures
+   for `claude-opus-5-5`.
+6. Fetches one trace from Jaeger and checks it holds spans from both services: agentwatch's
+   `agent.run`, its tool calls and model calls, and under each model call the gateway's
+   `POST /v1/messages` and its `chat claude-opus-5-5` attempt. It prints the link.
+
+It exits non-zero if any of that fails, and CI runs it on every push. A run looks like this:
+
+```
+4. Stop the OpenAI stand-in and keep asking citewise
+    200  How long does just-in-time production database access last  Offline answer from fake-small. ...
+  ok   citewise kept answering with its provider down
+5. What the gateway saw
+    openai     attempts: ok 4, unreachable 5
+    fake       attempts: ok 4
+    anthropic  attempts: ok 9
+    openai circuit: open
+6. Spend per team, from the gateway's own records
+    day         team            model            calls  tokens  cost_usd
+    2026-12-22  docs-search     fake-small       4      1943    0.002814
+    2026-12-22  docs-search     mock-chat        4      1294    0.000610
+    2026-12-22  research-agent  claude-opus-5-5  9      5756    0.016691
+    research-agent: gateway counted $0.016691, agentwatch counted $0.016691
+7. One trace from the caller through agentwatch and the gateway
+    15 spans from agentwatch, switchyard
+    http://localhost:16686/trace/02e96b8ff71368d4c89fe34bffcc28bc
+```
+
+The answers after the outage come from the offline fallback, so they are placeholders rather
+than real answers; what the demo shows is that citewise never sees the outage. In Grafana
+(`http://localhost:3000`) the same run shows both teams' spend and the failover, and Prometheus
+has `SwitchyardProviderFailing` and `SwitchyardCircuitOpen` pending.
+
+citewise and agentwatch are built from `main`; set `CITEWISE_REF` and `AGENTWATCH_REF` to pin a
+branch or tag. Ports: gateway 8000, citewise 8001, agentwatch 8002.
+
 ## Providers
 
 A provider is turned on by listing the models it should serve. Lists are JSON.
@@ -539,7 +612,8 @@ checks that a team limited to 3 requests a minute gets `200 200 200 429`, and th
 $0.01 daily budget gets `200` for a call that can fit and `402` for one that can't, then prints
 `switchyard spend` into the job summary. Last it prints `switchyard routes` and checks that a
 team granted only `smart` is answered by `fake-large`, the alias's first target, and that
-`/metrics` counted that request.
+`/metrics` counted that request. A separate `demo` job builds citewise and agentwatch from their
+repositories, starts the integration demo and runs `demo/run.py`.
 
 ## What was and wasn't run
 
@@ -565,6 +639,10 @@ Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
   Prometheus scraping the gateway with all ten rules loaded and healthy, Grafana serving the
   generated dashboard with its Prometheus data source answering, and Jaeger holding the traces,
   one of them under a `traceparent` sent with the requests. `promtool test rules` passes.
+- The integration demo, twice in a row: every check passing, citewise answering all eight
+  questions with its provider stopped for the last four, agentwatch's and the gateway's spend
+  for `research-agent` identical on each run (for example $0.016691), one 15-span trace across both services,
+  both Prometheus targets up, and the provider and circuit alerts pending during the outage.
 - GitHub Actions on every push.
 
 Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The

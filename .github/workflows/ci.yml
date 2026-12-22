@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    # Named explicitly so every step runs with pipefail: a failing command piped into tee
+    # still fails the step.
+    shell: bash
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -129,7 +135,24 @@ jobs:
       - name: Metrics show the traffic
         run: |
           curl -s http://localhost:8000/metrics | grep -E '^switchyard_(requests_total|cost_usd_total|circuit_state)' | tee -a "$GITHUB_STEP_SUMMARY"
-          curl -s http://localhost:8000/metrics | grep -q 'switchyard_requests_total{code="none",route="smart",status="200",team="routed"} 1.0'
+          curl -s http://localhost:8000/metrics | grep -F 'switchyard_requests_total{code="none",route="smart",status="200",team="routed"} 1.0' > /dev/null
       - name: Container logs
         if: failure()
         run: docker compose logs
+
+  demo:
+    # citewise and agentwatch, built from their own repositories, running through the gateway.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Start the demo stack
+        run: docker compose -f demo/docker-compose.yml up -d --build --wait
+      - name: Run the demo
+        run: python demo/run.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Container logs
+        if: failure()
+        run: docker compose -f demo/docker-compose.yml logs
