@@ -64,6 +64,7 @@ class Caller:
     daily_budget: Decimal | None = None
     monthly_budget: Decimal | None = None
     budget_alert_percent: int | None = None
+    expires_at: datetime | None = None
 
     def may_use(self, model: str) -> bool:
         return self.allowed_models is None or model in self.allowed_models
@@ -74,8 +75,8 @@ class NotFound(LookupError):
 
 
 class KeyStore:
-    def __init__(self, database_url: str) -> None:
-        self.engine = make_engine(database_url)
+    def __init__(self, database_url: str, pool_size: int = 20) -> None:
+        self.engine = make_engine(database_url, pool_size)
         migrate(self.engine)
         self._session = sessionmaker(self.engine, expire_on_commit=False)
 
@@ -293,6 +294,7 @@ class KeyStore:
                 daily_budget=record.team.daily_budget_usd,
                 monthly_budget=record.team.monthly_budget_usd,
                 budget_alert_percent=record.team.budget_alert_percent,
+                expires_at=record.expires_at,
             )
 
 

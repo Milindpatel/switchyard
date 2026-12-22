@@ -114,13 +114,15 @@ class UsageEvent(Base):
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 8), default=None)
 
 
-def make_engine(url: str) -> Engine:
+def make_engine(url: str, pool_size: int = 20) -> Engine:
+    """Each request takes a connection for its key lookup and another for its usage record, from
+    a worker thread, so the pool is sized for a busy process rather than SQLAlchemy's default 5."""
     if url.startswith("sqlite"):
         kwargs: dict[str, Any] = {"connect_args": {"check_same_thread": False}}
         if url in ("sqlite://", "sqlite:///:memory:"):
             kwargs["poolclass"] = StaticPool  # one shared in-memory database
         return create_engine(url, **kwargs)
-    return create_engine(url, pool_pre_ping=True)
+    return create_engine(url, pool_pre_ping=True, pool_size=pool_size, max_overflow=10)
 
 
 def alembic_config() -> Config:

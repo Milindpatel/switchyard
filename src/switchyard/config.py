@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     # Every /v1 call needs a gateway key. Turn off only for local experiments.
     require_keys: bool = True
     database_url: str = "sqlite:///./switchyard.db"
+    database_pool_size: int = Field(default=20, ge=1)
+    # How long the gateway remembers who a key belongs to. A busy key then costs one database
+    # lookup per period, not one per request; revoking a key, or changing a team's limits or
+    # budget, takes up to this long to apply. 0 looks every key up on every request.
+    key_cache_s: float = Field(default=5.0, ge=0)
 
     # Rate limits live in Redis. Redis is only contacted for a team or key that has a limit.
     redis_url: str | None = "redis://localhost:6379/0"

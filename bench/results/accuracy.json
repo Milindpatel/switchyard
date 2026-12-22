@@ -1,0 +1,22 @@
+{
+  "rate_limit": {
+    "requests": 2000,
+    "limit_per_minute": 100,
+    "seconds": 7.55,
+    "answered": 111,
+    "refused_429": 1889,
+    "refills_during_burst": 12,
+    "other": []
+  },
+  "budget": {
+    "requests": 2000,
+    "cap_usd": "0.50",
+    "answered": 160,
+    "refused_402": 1840,
+    "spent_usd": "0.481280",
+    "cost_per_call_usd": "0.003008",
+    "left_unspent_usd": "0.018720",
+    "overspend_usd": "0",
+    "other": []
+  }
+}

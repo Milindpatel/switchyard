@@ -1,0 +1,104 @@
+{
+  "callers": 16,
+  "seconds_per_phase": 20,
+  "timeout_s": 1,
+  "breaker_open_s": 5,
+  "phases": [
+    {
+      "phase": "baseline",
+      "requests": 8035,
+      "answered_percent": 100.0,
+      "by_backup_percent": 0.0,
+      "mean_attempts": 1.0,
+      "latency_ms": {
+        "p50": 33.64,
+        "p95": 76.06,
+        "p99": 137.66,
+        "max": 680.56,
+        "mean": 39.85
+      },
+      "errors": [],
+      "primary_circuit_at_end": "closed"
+    },
+    {
+      "phase": "primary slow (+300 ms)",
+      "requests": 1040,
+      "answered_percent": 100.0,
+      "by_backup_percent": 0.0,
+      "mean_attempts": 1.0,
+      "latency_ms": {
+        "p50": 307.57,
+        "p95": 327.71,
+        "p99": 370.4,
+        "max": 392.74,
+        "mean": 310.53
+      },
+      "errors": [],
+      "primary_circuit_at_end": "closed"
+    },
+    {
+      "phase": "primary fails 50%",
+      "requests": 6102,
+      "answered_percent": 100.0,
+      "by_backup_percent": 99.0,
+      "mean_attempts": 1.01,
+      "latency_ms": {
+        "p50": 35.45,
+        "p95": 145.51,
+        "p99": 261.03,
+        "max": 934.64,
+        "mean": 52.53
+      },
+      "errors": [],
+      "primary_circuit_at_end": "open"
+    },
+    {
+      "phase": "primary hangs",
+      "requests": 6212,
+      "answered_percent": 100.0,
+      "by_backup_percent": 100.0,
+      "mean_attempts": 1.0,
+      "latency_ms": {
+        "p50": 37.74,
+        "p95": 102.45,
+        "p99": 297.88,
+        "max": 1136.99,
+        "mean": 51.51
+      },
+      "errors": [],
+      "primary_circuit_at_end": "open"
+    },
+    {
+      "phase": "primary down (all 503)",
+      "requests": 8030,
+      "answered_percent": 100.0,
+      "by_backup_percent": 100.0,
+      "mean_attempts": 1.0,
+      "latency_ms": {
+        "p50": 33.6,
+        "p95": 77.55,
+        "p99": 148.6,
+        "max": 287.04,
+        "mean": 39.84
+      },
+      "errors": [],
+      "primary_circuit_at_end": "open"
+    },
+    {
+      "phase": "primary recovers",
+      "requests": 7449,
+      "answered_percent": 100.0,
+      "by_backup_percent": 0.2,
+      "mean_attempts": 1.0,
+      "latency_ms": {
+        "p50": 38.72,
+        "p95": 76.53,
+        "p99": 111.15,
+        "max": 245.08,
+        "mean": 42.95
+      },
+      "errors": [],
+      "primary_circuit_at_end": "closed"
+    }
+  ]
+}

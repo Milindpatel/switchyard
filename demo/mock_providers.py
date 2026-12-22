@@ -12,17 +12,56 @@ model; it exists so the gateway's routing, limits, spend and traces can be shown
 """
 
 import argparse
+import asyncio
 import itertools
 import json
+import random
 import re
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 
 PASSAGE = re.compile(r"\[(\d+)\] \([^)]*\)\n(.+?)(?:\n\n\[\d+\] |\Z)", re.S)
 SENTENCE = re.compile(r"(?<=[.!?])\s+")
 ids = itertools.count(1)
+
+
+@dataclass
+class Faults:
+    """What the benchmarks' chaos run turns on, through POST /admin/faults."""
+
+    error_rate: float = 0.0  # share of calls answered with a 503
+    latency_ms: int = 0  # added to every call
+    hang: bool = False  # never answer: the gateway's timeout has to cut it off
+
+
+def with_faults(app: FastAPI) -> Faults:
+    faults = Faults()
+    rng = random.Random(7)
+
+    @app.post("/admin/faults")
+    def set_faults(body: dict[str, Any]) -> dict[str, Any]:
+        for key, value in body.items():
+            setattr(faults, key, type(getattr(faults, key))(value))
+        return asdict(faults)
+
+    @app.middleware("http")
+    async def inject(request: Request, call_next: Any) -> Response:
+        if request.url.path.startswith("/v1/"):
+            if faults.hang:
+                await asyncio.sleep(3600)
+            if faults.latency_ms:
+                await asyncio.sleep(faults.latency_ms / 1000)
+            if faults.error_rate and rng.random() < faults.error_rate:
+                error = {"error": {"message": "injected overload", "type": "server_error"}}
+                return JSONResponse(error, status_code=503)
+        response: Response = await call_next(request)
+        return response
+
+    return faults
 
 
 def tokens(value: Any) -> int:
@@ -35,6 +74,7 @@ def first_sentence(text: str) -> str:
 
 def openai_app() -> FastAPI:
     app = FastAPI(title="mock OpenAI")
+    with_faults(app)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -100,6 +140,7 @@ def last_tool_call(messages: list[dict[str, Any]]) -> tuple[str | None, str]:
 
 def anthropic_app() -> FastAPI:
     app = FastAPI(title="mock Anthropic")
+    with_faults(app)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -160,7 +201,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", choices=["openai", "anthropic"], required=True)
     parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--host", default="0.0.0.0")
     args = parser.parse_args()
-    uvicorn.run(
-        openai_app() if args.api == "openai" else anthropic_app(), host="0.0.0.0", port=args.port
-    )
+    app = openai_app() if args.api == "openai" else anthropic_app()
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False, log_level="warning")

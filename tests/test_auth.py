@@ -1,5 +1,8 @@
 """Gateway keys on the HTTP surface, for both SDKs."""
 
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
 import anthropic
 import httpx
 import openai
@@ -7,8 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from switchyard.app import create_app
+from switchyard.auth import KeyCache
 from switchyard.config import Settings
-from switchyard.keys import KeyStore
+from switchyard.keys import KeyStore, hash_key
 from switchyard.providers import AnthropicProvider, FakeProvider
 from tests.conftest import ask
 from tests.mock_upstream import Upstream, anthropic_message
@@ -70,16 +74,50 @@ def test_auth_comes_before_validation(setup: tuple[TestClient, KeyStore, Upstrea
     assert r.status_code == 401
 
 
-def test_revoked_key_stops_on_the_next_request(
-    setup: tuple[TestClient, KeyStore, Upstream],
-) -> None:
-    client, store, _ = setup
+def test_revoked_key_stops_on_the_next_request_without_the_cache(store: KeyStore) -> None:
+    client = TestClient(create_app(Settings(key_cache_s=0), keys=store))
     store.create_team("t")
     raw, record = store.create_key("t")
     assert client.post("/v1/chat/completions", json=ask(), headers=bearer(raw)).status_code == 200
     store.revoke(record.prefix)
     r = client.post("/v1/chat/completions", json=ask(), headers=bearer(raw))
     assert r.status_code == 401
+
+
+def test_the_key_cache_remembers_valid_keys_for_its_ttl(store: KeyStore) -> None:
+    store.create_team("t")
+    raw, record = store.create_key("t")
+    now = [100.0]
+    cache = KeyCache(5, clock=lambda: now[0])
+    digest = hash_key(raw)
+    caller = store.authenticate(raw)
+    assert caller is not None
+    cache.put(digest, caller)
+    store.revoke(record.prefix)
+    assert cache.get(digest) == caller  # revoked, but remembered for up to 5 s
+    now[0] += 5
+    assert cache.get(digest) is None
+    assert cache.get(hash_key("sy-never-seen")) is None
+
+
+def test_the_key_cache_never_outlives_the_key(store: KeyStore) -> None:
+    store.create_team("t")
+    raw, _ = store.create_key("t", expires_in=timedelta(days=1))
+    caller = store.authenticate(raw)
+    assert caller is not None
+    cache = KeyCache(60)
+    cache.put("d", replace(caller, expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+    assert cache.get("d") is None
+    cache.put("d", caller)
+    assert cache.get("d") == caller
+
+
+def test_a_wrong_key_is_never_cached(setup: tuple[TestClient, KeyStore, Upstream]) -> None:
+    client, store, _ = setup
+    store.create_team("t")
+    for _ in range(2):
+        r = client.post("/v1/chat/completions", json=ask(), headers=bearer("sy-wrong"))
+        assert r.status_code == 401
 
 
 def test_model_limits(setup: tuple[TestClient, KeyStore, Upstream]) -> None:

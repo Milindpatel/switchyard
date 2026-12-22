@@ -16,7 +16,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from switchyard import __version__, errors
-from switchyard.auth import authenticate, check_model
+from switchyard.auth import KeyCache, authenticate, check_model
 from switchyard.budgets import BudgetGuard
 from switchyard.config import Settings
 from switchyard.errors import GatewayError, error_body
@@ -160,7 +160,12 @@ def create_app(
         router = build_router(settings, registry)
     registry = router.registry
     routes = router
-    store = (keys or KeyStore(settings.database_url)) if settings.require_keys else None
+    store = (
+        (keys or KeyStore(settings.database_url, settings.database_pool_size))
+        if settings.require_keys
+        else None
+    )
+    key_cache = KeyCache(settings.key_cache_s)
     if limiter is None:
         redis = (
             make_redis(
@@ -222,7 +227,7 @@ def create_app(
         """The team and key behind the request; None when keys are turned off."""
         if store is None:
             return None
-        caller = await authenticate(store, request)
+        caller = await authenticate(store, request, key_cache)
         setattr(request.state, TEAM, caller.team)
         annotate(request, **{"switchyard.team": caller.team})
         return caller

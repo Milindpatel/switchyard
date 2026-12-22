@@ -1,0 +1,86 @@
+{
+  "requests": 2000,
+  "workers": 32,
+  "rows": [
+    {
+      "setup": "direct to the provider stand-in",
+      "one_at_a_time_ms": {
+        "p50": 1.06,
+        "p95": 1.52,
+        "p99": 1.96,
+        "mean": 1.13
+      },
+      "32_at_a_time_ms": {
+        "p50": 40.85,
+        "p95": 164.46,
+        "p99": 276.51,
+        "mean": 59.05
+      },
+      "requests_per_second": 537
+    },
+    {
+      "setup": "gateway, no keys, limits or budgets",
+      "one_at_a_time_ms": {
+        "p50": 2.86,
+        "p95": 3.91,
+        "p99": 4.83,
+        "mean": 3.03
+      },
+      "32_at_a_time_ms": {
+        "p50": 66.69,
+        "p95": 165.73,
+        "p99": 236.29,
+        "mean": 79.01
+      },
+      "requests_per_second": 403
+    },
+    {
+      "setup": "gateway with a key and the usage record",
+      "one_at_a_time_ms": {
+        "p50": 4.78,
+        "p95": 6.03,
+        "p99": 6.99,
+        "mean": 4.82
+      },
+      "32_at_a_time_ms": {
+        "p50": 148.44,
+        "p95": 297.52,
+        "p99": 396.88,
+        "mean": 166.61
+      },
+      "requests_per_second": 191
+    },
+    {
+      "setup": "+ rate limits and a budget in Redis",
+      "one_at_a_time_ms": {
+        "p50": 6.26,
+        "p95": 7.86,
+        "p99": 9.12,
+        "mean": 6.42
+      },
+      "32_at_a_time_ms": {
+        "p50": 163.64,
+        "p95": 324.74,
+        "p99": 442.17,
+        "mean": 182.3
+      },
+      "requests_per_second": 175
+    },
+    {
+      "setup": "+ tracing, exported over OTLP",
+      "one_at_a_time_ms": {
+        "p50": 6.57,
+        "p95": 8.68,
+        "p99": 10.38,
+        "mean": 6.81
+      },
+      "32_at_a_time_ms": {
+        "p50": 176.08,
+        "p95": 338.8,
+        "p99": 440.95,
+        "mean": 196.02
+      },
+      "requests_per_second": 163
+    }
+  ]
+}

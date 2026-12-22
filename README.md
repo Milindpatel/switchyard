@@ -5,10 +5,10 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 **switchyard** is a self-hosted LLM gateway: one OpenAI-compatible endpoint that every app calls,
-which will check the caller's team, enforce rate limits and budgets, pick a provider, fail over
-when that provider breaks, and record tokens, cost and latency for every call.
+which checks the caller's team, enforces rate limits and budgets, picks a provider, fails over
+when that provider breaks, and records tokens, cost and latency for every call.
 
-It is being built in milestones. **Milestones 1 to 8 are done:** any OpenAI SDK client, and the
+It was built in nine milestones, **all done:** any OpenAI SDK client, and the
 Anthropic SDK, get answers through it by changing only their base URL and key, from OpenAI,
 Anthropic, Ollama or a built-in offline provider, streamed or not. Each caller holds a gateway
 key that belongs to a team, never a provider key. The team and key decide which models it may
@@ -36,7 +36,82 @@ provider API key.
 | 6 | Routing and failover: aliases with ordered fallbacks, retries, timeouts, circuit breakers | **done** |
 | 7 | Observability: OpenTelemetry traces, Prometheus metrics, generated Grafana dashboard, tested alerts, runbooks | **done** |
 | 8 | Integration demo: citewise and agentwatch behind the gateway, one trace, spend per team, a provider outage they don't see | **done** |
-| 9 | Load, chaos and overhead benchmarks | next |
+| 9 | Overhead, chaos and accuracy benchmarks; results and design decisions below | **done** |
+
+## Results
+
+Measured in December 2026 on one 4-vCPU cloud VM (Intel Xeon at 2.3 GHz, 15 GB), with the load
+generator, the gateway, PostgreSQL 17, Redis 7 and the provider stand-ins all on it, so the
+absolute numbers are this machine's and the comparisons between rows are what matters. Every
+number comes from a script in `bench/` and its JSON in `bench/results/`; CI runs a short version
+of each on every push so they keep working.
+
+### Overhead: what the gateway adds to a call
+
+`bench/overhead.py` sends the same request 2,000 times straight to a provider stand-in that
+answers in about a millisecond, then through the gateway to it, adding one feature at a time:
+
+| Setup | p50 | p95 | p99 | Added at p50 | 32 at a time, req/s |
+|---|---|---|---|---|---|
+| Direct to the provider stand-in | 1.06 ms | 1.52 ms | 1.96 ms | | 537 |
+| Gateway, no keys, limits or budgets | 2.86 ms | 3.91 ms | 4.83 ms | 1.8 ms | 403 |
+| + gateway key and the usage record (PostgreSQL) | 4.78 ms | 6.03 ms | 6.99 ms | 3.7 ms | 191 |
+| + rate limits and a budget in Redis | 6.26 ms | 7.86 ms | 9.12 ms | 5.2 ms | 175 |
+| + tracing, exported over OTLP | 6.57 ms | 8.68 ms | 10.38 ms | 5.5 ms | 163 |
+
+With everything on, the gateway adds **5.5 ms at p50 and 7.2 ms at p95** to a call. Against a
+model call that takes half a second or more, that is around 1%. One gateway process with
+everything on serves about 160 requests a second here; it scales out, since replicas share
+only Redis and PostgreSQL.
+
+The first run measured 6.9 ms at p50 for the key row and 107 requests a second with everything
+on. A profile under load showed a third of the database time going to looking up the same key
+on every request, and requests queueing for SQLAlchemy's default pool of five connections. The
+gateway now remembers a valid key for 5 seconds (`SWITCHYARD_KEY_CACHE_S`; revoking a key takes
+up to that long to apply) and keeps a pool of 20, which gave the numbers above: 52% more
+throughput with everything on. The next cost is the usage record, one `INSERT` per call;
+writing those in batches is the obvious next step.
+
+### Chaos: one provider breaking, phase by phase
+
+`bench/chaos.py` keeps 16 callers on the alias `fast` (a primary provider, then a backup) and
+changes what the primary does every 20 seconds. Each fault phase starts from a closed circuit;
+the last follows the outage straight on. Attempts time out after 1 s, and an open circuit
+probes after 5 s rather than the default 30, so a phase is long enough to see it close.
+
+| Phase | Requests | Answered | By the backup | p50 | p95 | Slowest | Circuit at the end |
+|---|---|---|---|---|---|---|---|
+| Baseline | 8,035 | 100% | 0% | 34 ms | 76 ms | 681 ms | closed |
+| Primary 300 ms slower | 1,040 | 100% | 0% | 308 ms | 328 ms | 393 ms | closed |
+| Primary fails 50% of calls | 6,102 | 100% | 99.0% | 35 ms | 146 ms | 935 ms | open |
+| Primary hangs | 6,212 | 100% | 100% | 38 ms | 102 ms | 1,137 ms | open |
+| Primary down (every call 503) | 8,030 | 100% | 100% | 34 ms | 78 ms | 287 ms | open |
+| Primary recovers | 7,449 | 100% | 0.2% | 39 ms | 77 ms | 245 ms | closed |
+
+**Every one of the 36,868 requests was answered**, through a slow, flaky, hung and dead primary.
+A hang costs the few requests already in flight one timeout each (the slowest, 1.1 s); after
+five failures in a row the circuit opens and the rest go straight to the backup. When the
+primary recovers, the first probe closes the circuit within 5 s and only 0.2% of that phase
+needed the backup. Being slow is not failing: the 300 ms phase stays on the primary, by design.
+
+The 50% phase shows the cost of a breaker that counts failures in a row. At hundreds of
+attempts a second, five failures in a row come within milliseconds, so a provider failing half
+its calls is treated as down and 99% of traffic moves to the backup. That is the safe choice for
+callers, but it gives up the half of the primary's answers that would have worked; a breaker
+over a failure rate in a time window would keep sending it some traffic. See Design decisions.
+
+### Accuracy: limits and budgets under a burst
+
+`bench/accuracy.py` fires 2,000 requests, 64 at a time, at a real gateway process with Redis and
+PostgreSQL:
+
+- **Rate limit**: a team allowed 100 requests a minute got **111 answered and 1,889 refused**
+  with `429` during a 7.6 s burst. The bucket refills one request every 0.6 s, so 12 more were
+  fairly earned while the burst ran: none got through beyond the limit.
+- **Budget**: a team with a **$0.50** daily cap had 160 calls answered and 1,840 refused with
+  `402`, and spent **$0.481280. It never went over.** Each call reserves its worst case ($0.020004:
+  its prompt plus all 20 tokens of `max_tokens`) before it runs and settles at its real cost
+  ($0.003008) after, so the cap stopped $0.018720 short: less than one call's reservation.
 
 ## Quick start
 
@@ -131,6 +206,8 @@ switchyard teams set-models search --all
 |---|---|---|
 | `SWITCHYARD_DATABASE_URL` | `sqlite:///./switchyard.db` | SQLite, or `postgresql+psycopg://user:pass@host/db` |
 | `SWITCHYARD_REQUIRE_KEYS` | `true` | Set `false` only for local experiments: every caller is then unrestricted |
+| `SWITCHYARD_DATABASE_POOL_SIZE` | `20` | Database connections per gateway process |
+| `SWITCHYARD_KEY_CACHE_S` | `5` | How long a valid key is remembered; revoking a key or changing its team takes up to this long to apply. `0` looks every key up on every request |
 
 The gateway runs its Alembic migrations at start-up, so upgrading is deploying the new image. A
 database made by milestone 3, before migrations existed, is recognised and upgraded in place with
@@ -549,13 +626,51 @@ and `midstream` (the stream breaks after its first chunk).
 | `SWITCHYARD_FAKE_FAIL_AFTER_CHUNKS` | `0` | `N` breaks every streamed answer after N chunks |
 | `SWITCHYARD_FAKE_FAULTS` | `[]` | A script of faults for the next calls, e.g. `["503","500","ok","midstream"]` |
 
+## Design decisions
+
+- **Why not LiteLLM?** Open-source gateways such as LiteLLM, Portkey and Envoy AI Gateway already
+  do this, with far more providers, and a team that needs a gateway should start with one of
+  them. This repository exists to show the internals and the trade-offs: what an atomic limit
+  looks like, why a retry is only safe before the first byte, and what a budget can promise.
+- **Python and FastAPI**, like the other repositories it sits in front of. The overhead
+  benchmark is the test of that choice: 1.8 ms as a plain proxy and 5.5 ms with every check on,
+  most of it database and Redis round trips rather than Python. A Go rewrite of the hot path
+  would not move those.
+- **Reserve, then settle**, for both token limits and budgets. A call's cost isn't known until
+  it finishes, so it takes its worst case first in one atomic Redis script and gives back the
+  difference after. Parallel calls therefore never overspend, and the price is stopping up to
+  one reservation short of a cap.
+- **Retry before the first byte, never after.** Once a stream has started, the caller has half
+  an answer; a retry would send a second one after it. The gateway waits for the provider's
+  first event before it answers, which is the last moment a retry is invisible.
+- **Circuit breakers in each process**, not in Redis. Each replica learns that a provider is down
+  from its own traffic within five requests, and a Redis outage can't take routing down with
+  it. The breaker counts failures in a row, which is simple to reason about but, as the chaos
+  run shows, treats a provider failing half its calls as down at high traffic; a failure-rate
+  window would be the next refinement.
+- **Fail open when Redis is down**, by default, and say so: requests go through with a logged
+  warning, a metric and a critical alert, and budgets fall back to the database. A team that
+  would rather refuse calls than overspend sets `SWITCHYARD_RATE_LIMIT_FAIL_OPEN=false`.
+- **Price from the model that answered**, not the one asked for, because aliases and dated model
+  versions mean they differ. An alias reserves at its dearest target.
+- **The alias is the grant.** A team allowed `smart` may use every target behind it, so a route
+  change is one reviewed edit to the routes file, not a change to every team.
+- **TOML for routes and prices**, where the plan said YAML: Python reads TOML with the standard
+  library, so the gateway needs no YAML parser, and a bad file stops start-up with the line
+  that's wrong.
+- **Keys remembered for 5 seconds.** The benchmark showed the per-request key lookup was the
+  biggest single cost; caching valid keys briefly cut it, at the price of a revoked key working
+  for up to 5 more seconds. `SWITCHYARD_KEY_CACHE_S=0` turns it off.
+
 ## Testing
 
 ```bash
 ruff check . && ruff format --check .
 mypy                     # strict
-pytest                   # 192 tests (one needs real Redis); 291 with both variables below set
+pytest                   # 195 tests (one needs real Redis); 297 with both variables below set
 python scripts/build_dashboards.py --check
+python bench/overhead.py && python bench/chaos.py   # add --quick for short runs
+SWITCHYARD_BENCH_REDIS_URL=redis://localhost:6379/0 python bench/accuracy.py
 promtool test rules deploy/prometheus/alerts.test.yml   # or through the prom/prometheus image
 ```
 
@@ -619,7 +734,7 @@ repositories, starts the integration demo and runs `demo/run.py`.
 
 Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
 
-- Lint, strict type-check and the 291 tests on PostgreSQL and real Redis, three times over to
+- Lint, strict type-check and the 297 tests on PostgreSQL and real Redis, more than once to
   check the timing-sensitive ones for flakiness.
 - The Docker build. The image holds 200 MB of files. Milestone 7's OpenTelemetry SDK and OTLP
   exporter (with protobuf and requests) added 9 MB; dropping uvicorn's `[standard]` extras that
@@ -643,12 +758,23 @@ Run in December 2026 (Python 3.13, Docker 29.10, PostgreSQL 17, Redis 7):
   questions with its provider stopped for the last four, agentwatch's and the gateway's spend
   for `research-agent` identical on each run (for example $0.016691), one 15-span trace across both services,
   both Prometheus targets up, and the provider and circuit alerts pending during the outage.
-- GitHub Actions on every push.
+- The three benchmarks in full, with the results in Results above and `bench/results/`: the
+  overhead run before and after the key cache, the chaos run, and the accuracy run on PostgreSQL
+  and Redis.
+- GitHub Actions on every push, including short runs of the three benchmarks and the whole
+  integration demo.
 
-Not run: **no real OpenAI, Anthropic or Ollama call has gone through the gateway yet.** The
-adapters are tested against mocked responses in each API's documented shape, and costs are
-computed from the test price table, not real prices. A short live run
-with real keys is planned for the benchmarks in milestone 9.
+Not run:
+
+- **No real OpenAI, Anthropic or Ollama call has gone through the gateway.** The adapters are
+  tested against mocked responses in each API's documented shape, the benchmarks and the demo
+  use stand-ins, and costs come from the demo and test price tables, not a live bill. A short
+  run with real keys would confirm the adapters and the prices against real answers.
+- **Several gateway replicas behind a load balancer.** The design keeps all shared state in
+  Redis and PostgreSQL and the tests cover the atomic scripts, but the benchmarks ran one
+  process.
+- **A long soak test.** The longest run was the two-minute chaos run; memory and connection
+  use over hours weren't measured.
 
 ## License
 

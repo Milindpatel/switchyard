@@ -57,6 +57,14 @@ jobs:
           SWITCHYARD_TEST_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@localhost:5432/switchyard
           SWITCHYARD_TEST_REDIS_URL: redis://localhost:6379/0
         run: pytest
+      - name: Benchmarks, short runs (the numbers in the README come from full runs)
+        env:
+          SWITCHYARD_BENCH_DATABASE_URL: postgresql+psycopg://switchyard:switchyard@localhost:5432/switchyard
+          SWITCHYARD_BENCH_REDIS_URL: redis://localhost:6379/0
+        run: |
+          python bench/overhead.py --quick
+          python bench/chaos.py --quick
+          python bench/accuracy.py --quick
 
   docker:
     runs-on: ubuntu-latest
